@@ -1,0 +1,188 @@
+"""CLI RAG-базы знаний по документации 1С:ERP.
+
+Команды:
+  init-db                  — применить миграции БД (migrations/*.sql)
+  index [--doc X] [--all]  — разобрать документацию, построить чанки и эмбеддинги
+  show [--doc X]           — показать содержимое БД (процессы → шаги → чанки → изображения)
+  search-process "запрос"  — поиск процессов по эмбеддингам
+  search-chunk "запрос"    — поиск чанков (с ID шага и процесса)
+  stats                    — сводные счётчики БД
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from rag1c.config import Settings  # noqa: E402
+from rag1c.embeddings import get_embedder  # noqa: E402
+from rag1c.pipeline import index_documents  # noqa: E402
+from rag1c.store import KnowledgeStore  # noqa: E402
+
+
+def setup_logging(settings: Settings) -> None:
+    logging.basicConfig(
+        level=getattr(logging, settings.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        handlers=[logging.StreamHandler(sys.stdout)],
+    )
+    # transformers/sentence-transformers сыплют предупреждениями — оставляем только ошибки
+    for noisy in ("httpx", "urllib3", "sentence_transformers", "transformers", "filelock"):
+        logging.getLogger(noisy).setLevel(logging.ERROR)
+
+
+def cmd_init_db(args: argparse.Namespace, settings: Settings) -> int:
+    with KnowledgeStore(settings) as store:
+        applied = store.apply_migrations()
+        print("Применены миграции:", ", ".join(applied))
+        print("Статистика БД:", store.stats())
+    return 0
+
+
+def cmd_index(args: argparse.Namespace, settings: Settings) -> int:
+    stats = index_documents(settings, name_filter=args.doc, force=args.force)
+    print(
+        f"Документов найдено: {stats.documents_found}; обработано: {stats.processed}; "
+        f"пропущено (без изменений): {stats.skipped}; ошибок: {stats.failed}"
+    )
+    print(
+        f"Записано: процессов={stats.processes}, шагов={stats.steps}, "
+        f"чанков={stats.chunks}, изображений={stats.images}"
+    )
+    if stats.errors:
+        print("Ошибки разбора:")
+        for err in stats.errors:
+            print(" -", err)
+        return 1
+    return 0
+
+
+def cmd_show(args: argparse.Namespace, settings: Settings) -> int:
+    with KnowledgeStore(settings) as store:
+        processes = store.list_processes(args.doc)
+        if not processes:
+            print("Процессы не найдены.")
+            return 1
+        for row in processes:
+            print("=" * 100)
+            print(f"ПРОЦЕСС #{row['id']}: {row['title']}")
+            print(f"  файл: {row['source_file_path']}")
+            print(
+                f"  шагов={row['step_count']}, чанков={row['chunk_count']}, "
+                f"изображений={row['image_count']}, эмбеддинг процесса={row['has_embedding']}"
+            )
+            tree = store.get_process_tree(row["id"])
+            if tree["description"]:
+                print(f"  Описание: {tree['description']}")
+            for step in tree["steps"]:
+                print("-" * 90)
+                print(
+                    f"  ШАГ #{step['id']} (порядок {step['order_number']}): {step['title']}  "
+                    f"[prev={step['previous_step_id']}, next={step['next_step_id']}]"
+                )
+                print(f"    краткое описание: {step['short_description']}")
+                print("    содержание:")
+                for line in step["content"].splitlines():
+                    print("      " + line)
+                print(f"    чанков: {len(step['chunks'])}")
+                for chunk in step["chunks"]:
+                    print(f"      ЧАНК #{chunk['id']} (порядок {chunk['order_number']}, "
+                          f"эмбеддинг={chunk['has_embedding']}):")
+                    for line in chunk["content"].splitlines():
+                        print("        " + line)
+                print(f"    изображений: {len(step['images'])}")
+                for img in step["images"]:
+                    print(
+                        f"      ИЗОБРАЖЕНИЕ #{img['id']} (порядок {img['order_number']}): "
+                        f"{img['image_path']}"
+                    )
+                    print(f"        описание: {img['description']}")
+    return 0
+
+
+def cmd_search(args: argparse.Namespace, settings: Settings) -> int:
+    embedder = get_embedder(settings)
+    vec = embedder.embed_query(args.query)
+    with KnowledgeStore(settings) as store:
+        if args.command == "search-process":
+            hits = store.search_processes(vec, limit=args.k)
+            print(f"Поиск по процессам (запрос: «{args.query}»):")
+            for h in hits:
+                print(f"  [{h['similarity']:.3f}] ПРОЦЕСС #{h['id']}: {h['title']}\n"
+                      f"      файл: {h['source_file_name']}")
+                if h["description"]:
+                    print(f"      описание: {h['description']}")
+        else:
+            hits = store.search_chunks(vec, limit=args.k)
+            print(f"Поиск по чанкам (запрос: «{args.query}»):")
+            for h in hits:
+                print(f"  [{h['similarity']:.3f}] ЧАНК #{h['id']} | ШАГ #{h['step_id']} "
+                      f"(шаг {h['step_order']}: {h['step_title']}) | "
+                      f"ПРОЦЕСС #{h['process_id']}: {h['process_title']}")
+                for line in h["content"].splitlines():
+                    print("      " + line)
+    return 0
+
+
+def cmd_stats(args: argparse.Namespace, settings: Settings) -> int:
+    with KnowledgeStore(settings) as store:
+        print("Статистика БД:", store.stats())
+        meta = store.get_embedding_meta()
+        print("Модель эмбеддингов:", meta)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="RAG-база знаний по документации 1С:ERP")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("init-db", help="Применить миграции БД")
+    p.set_defaults(func=cmd_init_db)
+
+    p = sub.add_parser("index", help="Разобрать документы и записать в БД")
+    p.add_argument("--doc", default=None, help="Фильтр по названию файла (подстрока)")
+    p.add_argument("--all", action="store_true", help="Обработать всю документацию")
+    p.add_argument("--force", action="store_true", help="Переиндексировать даже без изменений")
+    p.set_defaults(func=cmd_index)
+
+    p = sub.add_parser("show", help="Показать содержимое БД")
+    p.add_argument("--doc", default=None, help="Фильтр по названию процесса/файла (подстрока)")
+    p.set_defaults(func=cmd_show)
+
+    for name, func, help_text in (
+        ("search-process", cmd_search, "Поиск процессов"),
+        ("search-chunk", cmd_search, "Поиск чанков"),
+    ):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("query")
+        p.add_argument("-k", type=int, default=5)
+        p.set_defaults(func=func)
+
+    p = sub.add_parser("stats", help="Сводные счётчики БД")
+    p.set_defaults(func=cmd_stats)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
+        except Exception:  # noqa: BLE001
+            pass
+    settings = Settings()
+    setup_logging(settings)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args, settings)
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger("main").error("Ошибка выполнения: %s", exc)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

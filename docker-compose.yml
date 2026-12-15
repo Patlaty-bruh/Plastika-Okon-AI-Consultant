@@ -1,0 +1,44 @@
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    container_name: consultant-rag-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-consultant_rag}
+      POSTGRES_USER: ${POSTGRES_USER:-consultant}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-consultant}
+    ports:
+      - "${POSTGRES_PORT:-5435}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Миграции из репозитория применяются при первичной инициализации БД.
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-consultant} -d ${POSTGRES_DB:-consultant_rag}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build: .
+    container_name: consultant-rag-app
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_PORT: 5432
+    volumes:
+      - ./Документация для консультанта:/app/Документация для консультанта:ro
+      - ./data:/app/data
+      - ./logs:/app/logs
+      # Веса модели эмбеддингов не запекаются в образ: кэш HuggingFace общий с Agent_for_okna.
+      - hf-cache:/app/.cache/huggingface
+    command: ["python", "main.py", "init-db"]
+
+volumes:
+  pgdata:
+  hf-cache:
+    external: true
+    name: agent_for_okna_hf-cache

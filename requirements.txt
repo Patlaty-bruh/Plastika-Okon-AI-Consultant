@@ -1,0 +1,6 @@
+# torch ставится отдельно CPU-сборкой (см. Dockerfile): https://download.pytorch.org/whl/cpu
+sentence-transformers==6.3.0
+psycopg[binary]==3.3.9
+pgvector==0.5.1
+pydantic-settings==2.16.3
+python-docx==1.2.0
