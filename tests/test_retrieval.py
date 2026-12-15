@@ -2,9 +2,9 @@
 
 Запуск:  .venv\\Scripts\\python tests\\test_retrieval.py
 
-Проверки 1–6 работают с реальной БД и моделью эмбеддингов (нужны поднятый PostgreSQL
-и проиндексированная документация). Проверки 7 (технические ошибки) — на заглушках,
-без БД и без модели.
+Проверки 1–6, 8, 9 работают с реальной БД и моделью эмбеддингов (нужны поднятый PostgreSQL
+и проиндексированная документация). Проверки 7 и 10 (технические ошибки, слияние выдач) —
+на заглушках, без БД и без модели.
 """
 
 from __future__ import annotations
@@ -20,8 +20,10 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from rag1c.config import Settings  # noqa: E402
 from rag1c.retrieval import (  # noqa: E402
+    PARTIAL_MATCH_FACTOR,
     EmbeddingError,
     RetrievalStorageError,
+    _merge_hybrid,
     retrieve,
 )
 from rag1c.store import KnowledgeStore  # noqa: E402
@@ -327,6 +329,101 @@ def test_invalid_process_id(settings: Settings) -> None:
             pass
         else:
             raise AssertionError(f"process_id={bad!r} должен вызывать ValueError")
+
+
+# ---------- 9. гибридный поиск: ключевые слова + вектор ----------
+
+
+@test
+def test_lexical_finds_exact_code(settings: Settings) -> None:
+    # артикул/код есть в тексте, но не является словарным словом — его находит ключевой поиск
+    res = retrieve("07000.Белый_Створка", "detail", limit=3, settings=settings)
+    assert res.status == "success", res.message
+    assert res.chunks, "нет найденных фрагментов"
+    assert any("07000" in c.content for c in res.chunks), "совпадение по коду не найдено"
+    assert res.chunks[0].similarity == max(c.similarity for c in res.chunks)
+
+
+@test
+def test_lexical_finds_by_keyword(settings: Settings) -> None:
+    res = retrieve("штапик", "detail", limit=3, settings=settings)
+    assert res.status == "success", res.message
+    assert any("штапик" in c.content.lower() for c in res.chunks), "совпадение по слову не найдено"
+
+
+@test
+def test_lexical_respects_process_scope(settings: Settings) -> None:
+    with KnowledgeStore(settings) as store:
+        found = store.search_chunks_lexical("07000", limit=5, process_id=4)
+        empty = store.search_chunks_lexical("07000", limit=5, process_id=10)
+    assert found, "в процессе 4 должны быть совпадения по коду 07000"
+    assert all(h["process_id"] == 4 for h in found), {h["process_id"] for h in found}
+    assert empty == [], "поиск в рамках процесса 10 не должен возвращать чужие фрагменты"
+    assert all(h["match"] in ("all", "any") for h in found)
+
+
+@test
+def test_hybrid_can_be_disabled(settings: Settings) -> None:
+    vectors_only = settings.model_copy(update={"search_hybrid_enabled": False})
+    hybrid = retrieve("07000.Белый_Створка", "detail", limit=3, settings=settings)
+    dense = retrieve("07000.Белый_Створка", "detail", limit=3, settings=vectors_only)
+    assert hybrid.status == "success" and dense.status == "success", dense.message
+    assert hybrid.chunks[0].similarity == settings.search_lexical_weight, hybrid.chunks[0].similarity
+    assert dense.chunks[0].similarity < settings.search_lexical_weight, dense.chunks[0].similarity
+
+
+@test
+def test_semantic_results_not_lost_in_hybrid(settings: Settings) -> None:
+    # запрос без точных ключевых совпадений: порядок задаёт векторный поиск
+    res = retrieve("закрытие месяца", "overview", limit=5, settings=settings)
+    assert res.status == "success", res.message
+    assert res.processes
+    assert "закрыт" in res.processes[0].title.lower(), res.processes[0].title
+    assert res.processes[0].similarity < settings.search_lexical_weight, res.processes[0].similarity
+
+
+# ---------- 10. слияние векторной и ключевой выдач (без БД и модели) ----------
+
+
+@test
+def test_merge_hybrid_merges_and_ranks(settings: Settings) -> None:
+    dense = [
+        {"id": 1, "title": "A", "similarity": 0.60},
+        {"id": 2, "title": "B", "similarity": 0.20},  # ниже порога и нет в ключевой выдаче
+        {"id": 3, "title": "C", "similarity": 0.50},
+    ]
+    lexical = [
+        {"id": 4, "title": "D", "rank": 0.8, "match": "all"},
+        {"id": 3, "title": "C", "rank": 0.4, "match": "all"},
+    ]
+    hits = _merge_hybrid(dense, lexical, threshold=0.45, lexical_weight=0.85, limit=10)
+    assert [h["id"] for h in hits] == [4, 1, 3], [h["id"] for h in hits]
+    by_id = {h["id"]: h for h in hits}
+    assert by_id[4]["similarity"] == 0.85, by_id[4]
+    assert by_id[3]["similarity"] == 0.50, by_id[3]  # вектор (0.50) выше ключевого ранга (0.425)
+    assert by_id[1]["similarity"] == 0.60, by_id[1]
+    assert all("rank" not in h and "match" not in h for h in hits), hits
+    assert len(hits) == len({h["id"] for h in hits}), "дубликаты не объединены"
+
+
+@test
+def test_merge_hybrid_partial_match_is_discounted(settings: Settings) -> None:
+    # совпадение «по любому слову» требует опоры на векторный поиск и получает пониженный вес
+    lexical = [{"id": 1, "title": "A", "rank": 1.0, "match": "any"}]
+    supported = _merge_hybrid(
+        [{"id": 1, "title": "A", "similarity": 0.46}], lexical,
+        threshold=0.45, lexical_weight=0.85, limit=5,
+    )
+    assert supported and supported[0]["similarity"] == 0.85 * PARTIAL_MATCH_FACTOR, supported
+    assert _merge_hybrid([], lexical, threshold=0.45, lexical_weight=0.85, limit=5) == []
+
+
+@test
+def test_merge_hybrid_when_no_lexical(settings: Settings) -> None:
+    dense = [{"id": 1, "similarity": 0.9}, {"id": 2, "similarity": 0.1}]
+    hits = _merge_hybrid(dense, [], threshold=0.45, lexical_weight=0.85, limit=5)
+    assert [h["id"] for h in hits] == [1], hits
+    assert _merge_hybrid([], [], threshold=0.45, lexical_weight=0.85, limit=5) == []
 
 
 # ---------- запуск ----------

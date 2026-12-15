@@ -39,6 +39,11 @@ class Settings(BaseSettings):
     # Порог косинусной близости для retrieval: результаты ниже считаются нерелевантными.
     search_min_similarity: float = 0.45
 
+    # Гибридный поиск: к векторной выдаче добавляется полнотекстовый поиск по ключевым словам.
+    search_hybrid_enabled: bool = True
+    # Вес ключевого поиска в итоговой релевантности: лучший ключевой результат получает этот балл.
+    search_lexical_weight: float = 0.85
+
     log_level: str = "INFO"
 
     docs_dir: Path = PROJECT_ROOT / "Документация для консультанта"

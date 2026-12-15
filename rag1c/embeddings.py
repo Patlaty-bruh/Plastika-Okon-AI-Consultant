@@ -81,10 +81,19 @@ class Embedder:
 
 
 _EMBEDDER: Embedder | None = None
+_EMBEDDER_KEY: tuple[str, str, str] | None = None
 
 
 def get_embedder(settings: Settings) -> Embedder:
-    global _EMBEDDER
-    if _EMBEDDER is None or _EMBEDDER._settings is not settings:  # noqa: SLF001
+    """Общий на процесс `Embedder`: модель загружается в память один раз.
+
+    Ключ кэша — параметры модели (имя, устройство, dtype), а не объект `Settings`,
+    поэтому копии настроек не перезагружают модель (это грозило нехваткой памяти).
+    """
+    global _EMBEDDER, _EMBEDDER_KEY
+    key = (settings.embedding_model, settings.embedding_device or "", settings.embedding_dtype)
+    if _EMBEDDER is None or _EMBEDDER_KEY != key:
+        _EMBEDDER = None  # освободить прежнюю модель до загрузки новой
         _EMBEDDER = Embedder(settings)
+        _EMBEDDER_KEY = key
     return _EMBEDDER

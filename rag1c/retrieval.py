@@ -1,9 +1,15 @@
-"""Семантический поиск (retrieval) по базе знаний документации 1С:ERP.
+"""Гибридный поиск (retrieval) по базе знаний документации 1С:ERP.
+
+Поиск сочетает два сигнала:
+  * векторный — косинусная близость эмбеддингов запроса и документов;
+  * ключевые слова — полнотекстовый поиск PostgreSQL (`to_tsvector('russian', ...)`,
+    `plainto_tsquery`, `ts_rank_cd`): сначала по всем значимым словам запроса, затем (если
+    совпадений нет) хотя бы по одному слову.
 
 Слои разделены:
   * embedding запроса — `Embedder.embed_query` (rag1c/embeddings.py);
-  * векторный поиск и выборка связанных сущностей — SQL в `KnowledgeStore` (rag1c/store.py);
-  * сборка структурированного результата — этот модуль.
+  * векторный/ключевой поиск и выборка связанных сущностей — SQL в `KnowledgeStore` (rag1c/store.py);
+  * объединение выдач (`_merge_hybrid`) и сборка структурированного результата — этот модуль.
 
 Точка входа: `retrieve(query, depth, ...) -> RetrievalResult`.
 
@@ -209,6 +215,83 @@ def _scope_suffix(process_id: int | None) -> str:
     return f" в рамках выбранного процесса (process_id={process_id})"
 
 
+# Понижающий коэффициент для ключевых совпадений «по любому слову» (запасной режим OR).
+PARTIAL_MATCH_FACTOR = 0.6
+
+
+def _merge_hybrid(
+    dense_hits: list[dict],
+    lexical_hits: list[dict],
+    *,
+    threshold: float,
+    lexical_weight: float,
+    limit: int,
+) -> list[dict]:
+    """Объединить векторную и ключевую выдачи в один ранжированный список без дублей.
+
+    Итоговая релевантность (`similarity`) — максимум из косинусной близости и нормированного
+    ключевого ранга: лучший ключевой результат получает балл `lexical_weight`, остальные —
+    пропорционально своему `ts_rank_cd`. В выдачу попадают векторные результаты не ниже
+    `threshold` и все ключевые совпадения (даже если векторный поиск их не нашёл).
+
+    Ключевые совпадения «по любому слову» (`match="any"`, запасной режим, когда совпадений по
+    всем словам нет) — не самостоятельный сигнал: они получают понижающий коэффициент
+    `PARTIAL_MATCH_FACTOR` и попадают в выдачу только при опоре на векторный поиск
+    (косинусная близость не ниже `threshold`), иначе случайное общее слово давало бы находку
+    на любой запрос.
+    """
+    dense_by_id = {h["id"]: h for h in dense_hits}
+    lexical_by_id = {h["id"]: h for h in lexical_hits}
+    max_rank = max((float(h["rank"]) for h in lexical_hits), default=0.0)
+
+    merged: dict[int, dict] = {}
+    for item_id in dense_by_id.keys() | lexical_by_id.keys():
+        dense_similarity = float(dense_by_id[item_id]["similarity"]) if item_id in dense_by_id else 0.0
+        lexical_row = lexical_by_id.get(item_id)
+        if lexical_row is None and dense_similarity < threshold:
+            continue
+        lexical_similarity = 0.0
+        if lexical_row is not None and max_rank > 0:
+            lexical_similarity = lexical_weight * float(lexical_row["rank"]) / max_rank
+            if lexical_row.get("match") == "any":
+                lexical_similarity *= PARTIAL_MATCH_FACTOR
+        if lexical_row is not None and lexical_row.get("match") == "any" and dense_similarity < threshold:
+            continue
+        row = dict(dense_by_id.get(item_id) or lexical_row)
+        row.pop("rank", None)
+        row.pop("match", None)
+        row["similarity"] = max(dense_similarity, lexical_similarity)
+        merged[item_id] = row
+
+    hits = sorted(merged.values(), key=lambda h: (-float(h["similarity"]), h["id"]))
+    return hits[:limit]
+
+
+def _hybrid_hits(
+    store: KnowledgeStore,
+    dense: list[dict],
+    query: str,
+    limit: int,
+    min_similarity: float,
+    process_id: int | None,
+    use_lexical: bool,
+    lexical_weight: float,
+    lexical_search,
+    description: str,
+) -> list[dict]:
+    """Векторная выдача + ключевая выдача → один ранжированный список."""
+    lexical: list[dict] = []
+    if use_lexical:
+        lexical = _storage_call(description, lexical_search, query, limit=limit, process_id=process_id)
+    hits = _merge_hybrid(
+        dense, lexical, threshold=min_similarity, lexical_weight=lexical_weight, limit=limit
+    )
+    log.info(
+        "%s: векторных=%d, ключевых=%d, в выдаче=%d", description, len(dense), len(lexical), len(hits)
+    )
+    return hits
+
+
 def _search_processes(
     store: KnowledgeStore,
     vector: np.ndarray,
@@ -216,17 +299,24 @@ def _search_processes(
     limit: int,
     min_similarity: float,
     process_id: int | None,
+    *,
+    use_lexical: bool,
+    lexical_weight: float,
 ) -> RetrievalResult:
-    hits = _storage_call(
+    dense = _storage_call(
         "поиск процессов", store.search_processes, vector, limit=limit, process_id=process_id
     )
-    hits = [h for h in hits if h["similarity"] >= min_similarity]
+    hits = _hybrid_hits(
+        store, dense, query, limit, min_similarity, process_id, use_lexical, lexical_weight,
+        store.search_processes_lexical, "поиск процессов по ключевым словам",
+    )
     if not hits:
         return _not_found(
             "overview",
             query,
             f"По запросу «{query}» подходящих процессов не найдено{_scope_suffix(process_id)} "
-            f"(порог сходства {min_similarity:.2f}). Уточните формулировку или название операции в 1С.",
+            f"(ни по ключевым словам, ни по векторному сходству с порогом {min_similarity:.2f}). "
+            f"Уточните формулировку или название операции в 1С.",
             process_id,
         )
     processes = [
@@ -270,17 +360,24 @@ def _search_chunks(
     limit: int,
     min_similarity: float,
     process_id: int | None,
+    *,
+    use_lexical: bool,
+    lexical_weight: float,
 ) -> RetrievalResult:
-    hits = _storage_call(
+    dense = _storage_call(
         "поиск чанков", store.search_chunks, vector, limit=limit, process_id=process_id
     )
-    hits = [h for h in hits if h["similarity"] >= min_similarity]
+    hits = _hybrid_hits(
+        store, dense, query, limit, min_similarity, process_id, use_lexical, lexical_weight,
+        store.search_chunks_lexical, "поиск чанков по ключевым словам",
+    )
     if not hits:
         return _not_found(
             depth,
             query,
             f"По запросу «{query}» подходящих фрагментов документации не найдено{_scope_suffix(process_id)} "
-            f"(порог сходства {min_similarity:.2f}). Уточните формулировку или название операции в 1С.",
+            f"(ни по ключевым словам, ни по векторному сходству с порогом {min_similarity:.2f}). "
+            f"Уточните формулировку или название операции в 1С.",
             process_id,
         )
 
@@ -421,10 +518,18 @@ def retrieve(
     own_store = store is None
     store = _open_store(settings) if own_store else store
     try:
+        use_lexical = settings.search_hybrid_enabled
+        lexical_weight = settings.search_lexical_weight
         if depth == "overview":
-            result = _search_processes(store, vector, text, limit, threshold, process_id)
+            result = _search_processes(
+                store, vector, text, limit, threshold, process_id,
+                use_lexical=use_lexical, lexical_weight=lexical_weight,
+            )
         else:
-            result = _search_chunks(store, vector, text, depth, limit, threshold, process_id)
+            result = _search_chunks(
+                store, vector, text, depth, limit, threshold, process_id,
+                use_lexical=use_lexical, lexical_weight=lexical_weight,
+            )
     finally:
         if own_store:
             store.close()

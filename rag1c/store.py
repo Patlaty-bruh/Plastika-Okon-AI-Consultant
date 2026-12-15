@@ -356,6 +356,101 @@ class KnowledgeStore:
         ]
         return [dict(zip(keys, r)) for r in rows]
 
+    # ---------- поиск по ключевым словам (полнотекстовый, русский словарь) ----------
+
+    def _plain_tsquery(self, query_text: str, *, any_word: bool = False) -> str | None:
+        """Текст запроса → tsquery (русский словарь).
+
+        `any_word=False` — все значимые слова запроса (AND), `any_word=True` — любое из них (OR).
+        None — если значимых слов нет (одни стоп-слова или пустой запрос).
+        """
+        row = self._conn.execute(
+            "SELECT plainto_tsquery('russian', %s)::text", (query_text,)
+        ).fetchone()
+        text = (row[0] if row else "") or ""
+        if not text:
+            return None
+        return text.replace(" & ", " | ") if any_word else text
+
+    def search_processes_lexical(
+        self, query_text: str, limit: int = 5, process_id: int | None = None
+    ) -> list[dict]:
+        """Полнотекстовый поиск по процессам (название + описание).
+
+        Сначала ищутся процессы, где встречаются все значимые слова запроса (AND, поле
+        `match="all"`), а если таких нет — где встречается хотя бы одно слово (OR, `match="any"`).
+        """
+        for any_word in (False, True):
+            tsquery = self._plain_tsquery(query_text, any_word=any_word)
+            if tsquery is None:
+                return []
+            sql = """
+                SELECT p.id, p.title, p.description, p.source_file_name, p.source_file_path,
+                       ts_rank_cd(
+                           to_tsvector('russian', coalesce(p.title, '') || ' ' || coalesce(p.description, '')),
+                           %s::tsquery
+                       ) AS rank
+                FROM processes p
+                WHERE to_tsvector('russian', coalesce(p.title, '') || ' ' || coalesce(p.description, ''))
+                      @@ %s::tsquery
+            """
+            params: list[object] = [tsquery, tsquery]
+            if process_id is not None:
+                sql += " AND p.id = %s"
+                params.append(process_id)
+            sql += " ORDER BY rank DESC, p.id LIMIT %s"
+            params.append(limit)
+            rows = self._conn.execute(sql, params).fetchall()
+            if rows:
+                keys = [
+                    "id", "title", "description", "source_file_name", "source_file_path", "rank",
+                ]
+                hits = [dict(zip(keys, r)) for r in rows]
+                match = "any" if any_word else "all"
+                for h in hits:
+                    h["match"] = match
+                return hits
+        return []
+
+    def search_chunks_lexical(
+        self, query_text: str, limit: int = 5, process_id: int | None = None
+    ) -> list[dict]:
+        """Полнотекстовый поиск по чанкам (content): AND (`match="all"`), иначе OR (`match="any"`)."""
+        for any_word in (False, True):
+            tsquery = self._plain_tsquery(query_text, any_word=any_word)
+            if tsquery is None:
+                return []
+            sql = """
+                SELECT c.id, c.step_id, c.order_number, c.content,
+                       ts_rank_cd(to_tsvector('russian', c.content), %s::tsquery) AS rank,
+                       s.order_number AS step_order, s.title AS step_title,
+                       p.id AS process_id, p.title AS process_title,
+                       p.source_file_name, p.source_file_path
+                FROM chunks c
+                JOIN steps s ON s.id = c.step_id
+                JOIN processes p ON p.id = s.process_id
+                WHERE to_tsvector('russian', c.content) @@ %s::tsquery
+            """
+            params: list[object] = [tsquery, tsquery]
+            if process_id is not None:
+                sql += " AND s.process_id = %s"
+                params.append(process_id)
+            sql += " ORDER BY rank DESC, c.id LIMIT %s"
+            params.append(limit)
+            rows = self._conn.execute(sql, params).fetchall()
+            if rows:
+                keys = [
+                    "id", "step_id", "order_number", "content", "rank", "step_order",
+                    "step_title", "process_id", "process_title", "source_file_name",
+                    "source_file_path",
+                ]
+                hits = [dict(zip(keys, r)) for r in rows]
+                match = "any" if any_word else "all"
+                for h in hits:
+                    h["match"] = match
+                return hits
+        return []
+
     # ---------- связанные сущности для retrieval ----------
 
     def get_processes_by_ids(self, process_ids: list[int]) -> list[dict]:
