@@ -33,8 +33,11 @@ class Settings(BaseSettings):
     embedding_batch_size: int = 8
     query_instruction: str = QUERY_INSTRUCTION
 
-    chunk_merge_threshold: float = 0.58
+    chunk_merge_threshold: float = 0.35
     chunk_max_chars: int = 1200
+
+    # Порог косинусной близости для retrieval: результаты ниже считаются нерелевантными.
+    search_min_similarity: float = 0.45
 
     log_level: str = "INFO"
 

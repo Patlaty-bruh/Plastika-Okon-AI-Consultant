@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 from pathlib import Path
@@ -21,17 +22,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rag1c.config import Settings  # noqa: E402
 from rag1c.embeddings import get_embedder  # noqa: E402
 from rag1c.pipeline import index_documents  # noqa: E402
+from rag1c.retrieval import DEPTHS, retrieve  # noqa: E402
 from rag1c.store import KnowledgeStore  # noqa: E402
 
 
 def setup_logging(settings: Settings) -> None:
+    settings.log_file.parent.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         level=getattr(logging, settings.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
-        handlers=[logging.StreamHandler(sys.stdout)],
+        handlers=[
+            logging.StreamHandler(sys.stderr),
+            logging.FileHandler(settings.log_file, encoding="utf-8"),
+        ],
     )
     # transformers/sentence-transformers сыплют предупреждениями — оставляем только ошибки
-    for noisy in ("httpx", "urllib3", "sentence_transformers", "transformers", "filelock"):
+    for noisy in (
+        "httpx", "httpx2", "urllib3", "huggingface_hub", "sentence_transformers",
+        "transformers", "filelock",
+    ):
         logging.getLogger(noisy).setLevel(logging.ERROR)
 
 
@@ -136,6 +145,18 @@ def cmd_stats(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def cmd_retrieve(args: argparse.Namespace, settings: Settings) -> int:
+    result = retrieve(
+        args.query,
+        args.depth,
+        limit=args.k,
+        min_similarity=args.min_similarity,
+        settings=settings,
+    )
+    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    return 0 if result.status == "success" else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="RAG-база знаний по документации 1С:ERP")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -161,6 +182,16 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("query")
         p.add_argument("-k", type=int, default=5)
         p.set_defaults(func=func)
+
+    p = sub.add_parser("retrieve", help="Семантический поиск (overview | step | detail)")
+    p.add_argument("query")
+    p.add_argument("--depth", choices=DEPTHS, default="step")
+    p.add_argument("-k", type=int, default=None, help="Число результатов векторного поиска")
+    p.add_argument(
+        "--min-similarity", type=float, default=None,
+        help="Минимальная косинусная близость (по умолчанию из настроек)",
+    )
+    p.set_defaults(func=cmd_retrieve)
 
     p = sub.add_parser("stats", help="Сводные счётчики БД")
     p.set_defaults(func=cmd_stats)

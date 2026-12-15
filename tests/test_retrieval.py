@@ -1,0 +1,306 @@
+"""Минимальный тестовый сценарий для retrieval (rag1c/retrieval.py).
+
+Запуск:  .venv\\Scripts\\python tests\\test_retrieval.py
+
+Проверки 1–6 работают с реальной БД и моделью эмбеддингов (нужны поднятый PostgreSQL
+и проиндексированная документация). Проверки 7 (технические ошибки) — на заглушках,
+без БД и без модели.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import psycopg
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from rag1c.config import Settings  # noqa: E402
+from rag1c.retrieval import (  # noqa: E402
+    EmbeddingError,
+    RetrievalStorageError,
+    retrieve,
+)
+from rag1c.store import KnowledgeStore  # noqa: E402
+
+TESTS = []
+
+
+def test(func):
+    TESTS.append(func)
+    return func
+
+
+def _all_image_paths_exist(result) -> bool:
+    return all((PROJECT_ROOT / image.image_path).exists() for image in result.images)
+
+
+# ---------- 1. поиск подходящего процесса (overview) ----------
+
+
+@test
+def test_overview_finds_process(settings: Settings) -> None:
+    res = retrieve("Как оформить производство без заказа?", "overview", limit=3, settings=settings)
+    assert res.status == "success", res.message
+    assert res.depth == "overview"
+    assert res.processes, "нет найденных процессов"
+    top = res.processes[0]
+    assert "производств" in top.title.lower() and "без заказа" in top.title.lower(), top.title
+    assert top.description, "у процесса нет описания"
+    assert top.similarity > 0.6, top.similarity
+    # на глубине overview чанки/шаги/изображения не извлекаются
+    assert res.chunks == [] and res.steps == [] and res.images == []
+    # 5. возврат исходного файла
+    assert res.source_files, "нет source_files"
+    assert res.source_files[0].source_file_name.endswith(".docx")
+    assert (settings.docs_dir / res.source_files[0].source_file_path).exists(), (
+        res.source_files[0].source_file_path
+    )
+
+
+# ---------- 2. поиск подходящего шага (step) ----------
+
+
+@test
+def test_step_finds_step_with_content_and_images(settings: Settings) -> None:
+    res = retrieve(
+        "как списать ТМЦ из эксплуатации при поломке", "step", limit=3, settings=settings
+    )
+    assert res.status == "success", res.message
+    assert res.depth == "step"
+    assert res.chunks, "нет найденных чанков"
+    assert res.steps, "нет родительских шагов"
+    # у каждого чанка есть родительский шаг и процесс
+    step_ids = {s.id for s in res.steps}
+    process_ids = {p.id for p in res.processes}
+    for chunk in res.chunks:
+        assert chunk.step_id in step_ids, chunk
+        assert chunk.process_id in process_ids, chunk
+    # на глубине step шаг отдаётся с полным содержанием
+    for step in res.steps:
+        assert step.content, f"у шага {step.id} нет полного содержания"
+        assert step.process_id in process_ids
+    # связи соседних шагов сохранены
+    assert any(s.previous_step_id or s.next_step_id for s in res.steps)
+
+
+# ---------- 3. поиск конкретного фрагмента (detail) ----------
+
+
+@test
+def test_detail_returns_fragments_only(settings: Settings) -> None:
+    res = retrieve(
+        "какое поле указывает цеховую кладовую в заказе материалов",
+        "detail",
+        limit=3,
+        settings=settings,
+    )
+    assert res.status == "success", res.message
+    assert res.depth == "detail"
+    assert res.chunks, "нет найденных фрагментов"
+    assert res.steps, "нет информации о родительском шаге"
+    for step in res.steps:
+        assert step.content is None, "на глубине detail полное содержание шага не отдаётся"
+        assert step.title, "у шага нет названия"
+    # фрагменты несут текст и похожесть
+    assert all(c.content and c.similarity > 0 for c in res.chunks)
+
+
+# ---------- 4. возврат связанных изображений ----------
+
+
+@test
+def test_images_are_returned_and_exist_on_disk(settings: Settings) -> None:
+    res = retrieve(
+        "Добавить выпускаемую продукцию в производство без заказа", "step", limit=2,
+        settings=settings,
+    )
+    assert res.status == "success", res.message
+    assert res.images, "у найденных шагов нет изображений"
+    step_ids = {s.id for s in res.steps}
+    for image in res.images:
+        assert image.step_id in step_ids, "изображение не относится к найденным шагам"
+        assert image.image_path and image.description, image
+    assert _all_image_paths_exist(res), "файл изображения отсутствует на диске"
+    # у шага с несколькими изображениями возвращаются все, по порядку
+    counts: dict[int, list[int]] = {}
+    for image in res.images:
+        counts.setdefault(image.step_id, []).append(image.order_number)
+    assert any(len(v) > 1 for v in counts.values()), counts
+    assert any(v == sorted(v) for v in counts.values()), counts
+
+
+@test
+def test_no_images_is_not_an_error(settings: Settings) -> None:
+    # берём чанк шага, у которого нет ни одного изображения, и ищем по его же тексту
+    with KnowledgeStore(settings) as store:
+        row = store._conn.execute(  # noqa: SLF001
+            """
+            SELECT c.content FROM chunks c
+            JOIN steps s ON s.id = c.step_id
+            WHERE NOT EXISTS (SELECT 1 FROM images i WHERE i.step_id = s.id)
+            ORDER BY length(c.content)
+            LIMIT 1
+            """
+        ).fetchone()
+    assert row is not None, "в БД нет шагов без изображений для проверки"
+    res = retrieve(row[0], "step", limit=1, min_similarity=0.0, settings=settings)
+    assert res.status == "success", res.message
+    assert res.chunks and res.steps
+    assert res.images == [], "у шага нет изображений, но они появились в результате"
+    assert "не ошибка" in res.message
+
+
+# ---------- 6. ничего не найдено ----------
+
+
+@test
+def test_not_found_for_irrelevant_query(settings: Settings) -> None:
+    res = retrieve("рецепт борща с капустой", "step", settings=settings)
+    assert res.status == "not_found", res.message
+    assert res.processes == [] and res.chunks == [] and res.steps == []
+    assert res.images == [] and res.source_files == []
+    assert "не найдено" in res.message
+
+
+@test
+def test_not_found_for_empty_query(settings: Settings) -> None:
+    res = retrieve("   ", "overview", settings=settings)
+    assert res.status == "not_found"
+    assert "Пустой запрос" in res.message
+
+
+@test
+def test_not_found_overview_for_irrelevant_query(settings: Settings) -> None:
+    res = retrieve("настроить телеграм бота на python", "overview", settings=settings)
+    assert res.status == "not_found", res.message
+    assert res.processes == []
+
+
+@test
+def test_invalid_depth_raises(settings: Settings) -> None:
+    try:
+        retrieve("запрос", "unknown", settings=settings)
+    except ValueError as exc:
+        assert "Неизвестная глубина" in str(exc)
+    else:
+        raise AssertionError("ожидалась ValueError")
+
+
+# ---------- 7. технические ошибки ----------
+
+
+class _BrokenEmbedder:
+    def embed_query(self, text: str) -> np.ndarray:
+        raise RuntimeError("модель недоступна")
+
+
+class _WrongShapeEmbedder:
+    def embed_query(self, text: str) -> np.ndarray:
+        return np.ones(3, dtype=np.float32)
+
+
+class _NanEmbedder:
+    def embed_query(self, text: str) -> np.ndarray:
+        vec = np.ones(1024, dtype=np.float32)
+        vec[0] = np.nan
+        return vec
+
+
+class _ZeroEmbedder:
+    def embed_query(self, text: str) -> np.ndarray:
+        return np.zeros(1024, dtype=np.float32)
+
+
+class _BrokenStore:
+    def search_processes(self, *args, **kwargs):
+        raise psycopg.OperationalError("connection lost")
+
+    def search_chunks(self, *args, **kwargs):
+        raise psycopg.OperationalError("connection lost")
+
+
+class _GoodEmbedder:
+    def embed_query(self, text: str) -> np.ndarray:
+        return np.ones(1024, dtype=np.float32) / np.sqrt(1024)
+
+
+@test
+def test_embedding_error_keeps_cause(settings: Settings) -> None:
+    # ошибка модели — исходная причина сохраняется
+    try:
+        retrieve("запрос", "step", settings=settings, embedder=_BrokenEmbedder())
+    except EmbeddingError as exc:
+        assert isinstance(exc.__cause__, RuntimeError), exc.__cause__
+    else:
+        raise AssertionError("ожидалась EmbeddingError")
+    # некорректный формат вектора — тоже EmbeddingError (своей причины нет)
+    for fake in (_WrongShapeEmbedder(), _NanEmbedder(), _ZeroEmbedder()):
+        try:
+            retrieve("запрос", "step", settings=settings, embedder=fake)
+        except EmbeddingError as exc:
+            assert "Некорректный формат embedding" in str(exc), str(exc)
+        else:
+            raise AssertionError(f"ожидалась EmbeddingError для {type(fake).__name__}")
+
+
+@test
+def test_db_error_keeps_cause(settings: Settings) -> None:
+    try:
+        retrieve("запрос", "step", settings=settings, embedder=_GoodEmbedder(), store=_BrokenStore())
+    except RetrievalStorageError as exc:
+        assert isinstance(exc.__cause__, psycopg.OperationalError), exc.__cause__
+    else:
+        raise AssertionError("ожидалась RetrievalStorageError")
+
+
+@test
+def test_db_connection_error_keeps_cause(settings: Settings) -> None:
+    bad = settings.model_copy(update={"postgres_port": 1})  # заведомо закрытый порт
+    try:
+        retrieve("запрос", "overview", settings=bad, embedder=_GoodEmbedder())
+    except RetrievalStorageError as exc:
+        assert exc.__cause__ is not None
+    else:
+        raise AssertionError("ожидалась RetrievalStorageError")
+
+
+@test
+def test_db_error_is_not_not_found(settings: Settings) -> None:
+    try:
+        retrieve("запрос", "step", settings=settings, embedder=_GoodEmbedder(), store=_BrokenStore())
+    except RetrievalStorageError:
+        return
+    except Exception as exc:  # noqa: BLE001
+        raise AssertionError(f"неожиданное исключение: {type(exc).__name__}: {exc}") from exc
+    raise AssertionError("техническая ошибка не должна превращаться в результат поиска")
+
+
+# ---------- запуск ----------
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
+        except Exception:  # noqa: BLE001
+            pass
+    settings = Settings()
+    failed = 0
+    for func in TESTS:
+        try:
+            func(settings)
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            print(f"FAIL {func.__name__}: {type(exc).__name__}: {exc}")
+        else:
+            print(f"PASS {func.__name__}")
+    print(f"\nИтого: {len(TESTS) - failed} из {len(TESTS)} проверок пройдено")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -300,7 +300,7 @@ class KnowledgeStore:
         vec = np.asarray(query_vec, dtype=np.float32)
         rows = self._conn.execute(
             """
-            SELECT p.id, p.title, p.description, p.source_file_name,
+            SELECT p.id, p.title, p.description, p.source_file_name, p.source_file_path,
                    1 - (p.embedding <=> %s) AS similarity
             FROM processes p
             WHERE p.embedding IS NOT NULL
@@ -309,16 +309,21 @@ class KnowledgeStore:
             """,
             (vec, vec, limit),
         ).fetchall()
-        keys = ["id", "title", "description", "source_file_name", "similarity"]
+        keys = [
+            "id", "title", "description", "source_file_name", "source_file_path",
+            "similarity",
+        ]
         return [dict(zip(keys, r)) for r in rows]
 
     def search_chunks(self, query_vec: np.ndarray, limit: int = 5) -> list[dict]:
         vec = np.asarray(query_vec, dtype=np.float32)
         rows = self._conn.execute(
             """
-            SELECT c.id, c.step_id, c.content, 1 - (c.embedding <=> %s) AS similarity,
+            SELECT c.id, c.step_id, c.order_number, c.content,
+                   1 - (c.embedding <=> %s) AS similarity,
                    s.order_number AS step_order, s.title AS step_title,
-                   p.id AS process_id, p.title AS process_title, p.source_file_name
+                   p.id AS process_id, p.title AS process_title,
+                   p.source_file_name, p.source_file_path
             FROM chunks c
             JOIN steps s ON s.id = c.step_id
             JOIN processes p ON p.id = s.process_id
@@ -329,8 +334,59 @@ class KnowledgeStore:
             (vec, vec, limit),
         ).fetchall()
         keys = [
-            "id", "step_id", "content", "similarity", "step_order", "step_title",
-            "process_id", "process_title", "source_file_name",
+            "id", "step_id", "order_number", "content", "similarity", "step_order",
+            "step_title", "process_id", "process_title", "source_file_name",
+            "source_file_path",
+        ]
+        return [dict(zip(keys, r)) for r in rows]
+
+    # ---------- связанные сущности для retrieval ----------
+
+    def get_processes_by_ids(self, process_ids: list[int]) -> list[dict]:
+        if not process_ids:
+            return []
+        rows = self._conn.execute(
+            """
+            SELECT id, title, description, source_file_path, source_file_name
+            FROM processes WHERE id = ANY(%s) ORDER BY id
+            """,
+            (list(process_ids),),
+        ).fetchall()
+        keys = ["id", "title", "description", "source_file_path", "source_file_name"]
+        return [dict(zip(keys, r)) for r in rows]
+
+    def get_steps_by_ids(self, step_ids: list[int]) -> list[dict]:
+        if not step_ids:
+            return []
+        rows = self._conn.execute(
+            """
+            SELECT id, process_id, order_number, title, short_description, content,
+                   previous_step_id, next_step_id
+            FROM steps WHERE id = ANY(%s)
+            ORDER BY process_id, order_number, id
+            """,
+            (list(step_ids),),
+        ).fetchall()
+        keys = [
+            "id", "process_id", "order_number", "title", "short_description", "content",
+            "previous_step_id", "next_step_id",
+        ]
+        return [dict(zip(keys, r)) for r in rows]
+
+    def get_images_by_step_ids(self, step_ids: list[int]) -> list[dict]:
+        if not step_ids:
+            return []
+        rows = self._conn.execute(
+            """
+            SELECT id, step_id, order_number, image_path, description, caption, highlights
+            FROM images WHERE step_id = ANY(%s)
+            ORDER BY step_id, order_number, id
+            """,
+            (list(step_ids),),
+        ).fetchall()
+        keys = [
+            "id", "step_id", "order_number", "image_path", "description", "caption",
+            "highlights",
         ]
         return [dict(zip(keys, r)) for r in rows]
 

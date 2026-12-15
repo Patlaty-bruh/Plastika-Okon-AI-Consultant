@@ -7,14 +7,16 @@
 ## Структура
 
 ```
-main.py                 CLI (init-db, index, show, search-process, search-chunk, stats)
+main.py                 CLI (init-db, index, show, retrieve, search-process, search-chunk, stats)
 rag1c/config.py         настройки (переменные окружения / .env)
 rag1c/extract.py        разбор docx: процесс → шаги → цель/действия/данные/результат + картинки
 rag1c/chunking.py       смысловой чанкинг шагов
 rag1c/embeddings.py     локальная модель эмбеддингов (sentence-transformers)
 rag1c/store.py          PostgreSQL + pgvector: схема, запись, поиск, статистика
+rag1c/retrieval.py      retrieval: структурированный результат поиска (overview/step/detail)
 rag1c/pipeline.py       индексация документов (идемпотентно по hash файла)
 migrations/001_init.sql схема БД и индексы (HNSW, FTS)
+tests/test_retrieval.py сценарий проверки retrieval (без pytest)
 Dockerfile              образ CLI-приложения
 docker-compose.yml      БД pgvector + приложение
 data/images/            извлечённые изображения (по папке на документ)
@@ -68,6 +70,29 @@ rem переиндексировать принудительно
 .venv\Scripts\python main.py search-chunk "какое подразделение указать в шапке" -k 5
 .venv\Scripts\python main.py stats
 ```
+
+## Retrieval (структурированный поиск)
+
+```bat
+.venv\Scripts\python main.py retrieve "Как оформить производство без заказа?" --depth overview -k 3
+.venv\Scripts\python main.py retrieve "как списать ТМЦ из эксплуатации" --depth step
+.venv\Scripts\python main.py retrieve "какое поле указывает цеховую кладовую" --depth detail
+.venv\Scripts\python tests\test_retrieval.py
+```
+
+`retrieve(query, depth, *, limit, min_similarity, settings, embedder, store)` возвращает `RetrievalResult`
+(`status`, `depth`, `query`, `message`, `processes`, `chunks`, `steps`, `images`, `source_files`, `to_dict()`).
+Глубины:
+
+| Глубина | Поиск | Что возвращается |
+|---|---|---|
+| `overview` | по `processes.embedding` | процессы + описание + исходный документ |
+| `step` | по `chunks.embedding` | чанки, полное содержание родительских шагов, все их изображения, процессы, исходные файлы |
+| `detail` | по `chunks.embedding` | чанки, краткая информация о шаге (без `content`), изображения шага, процессы, исходные файлы |
+
+Ничего не найдено (ниже `SEARCH_MIN_SIMILARITY=0.45`, пустой запрос) — `status="not_found"` с сообщением,
+без исключений. Технические ошибки (модель, подключение к БД, SQL, формат вектора) — `EmbeddingError` /
+`RetrievalStorageError` (наследники `RetrievalError`) с исходной причиной в `__cause__`, в лог пишутся.
 
 ## Docker
 
