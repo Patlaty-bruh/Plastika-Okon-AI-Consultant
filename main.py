@@ -151,6 +151,7 @@ def cmd_retrieve(args: argparse.Namespace, settings: Settings) -> int:
         args.depth,
         limit=args.k,
         min_similarity=args.min_similarity,
+        process_id=args.process_id,
         settings=settings,
     )
     print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
@@ -190,6 +191,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--min-similarity", type=float, default=None,
         help="Минимальная косинусная близость (по умолчанию из настроек)",
+    )
+    p.add_argument(
+        "--process-id", type=int, default=None,
+        help="Ограничить поиск одним процессом (по умолчанию — вся база)",
     )
     p.set_defaults(func=cmd_retrieve)
 

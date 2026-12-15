@@ -296,29 +296,42 @@ class KnowledgeStore:
 
     # ---------- поиск ----------
 
-    def search_processes(self, query_vec: np.ndarray, limit: int = 5) -> list[dict]:
+    def search_processes(
+        self,
+        query_vec: np.ndarray,
+        limit: int = 5,
+        process_id: int | None = None,
+    ) -> list[dict]:
+        """Векторный поиск по процессам; при заданном process_id — только этот процесс."""
         vec = np.asarray(query_vec, dtype=np.float32)
-        rows = self._conn.execute(
-            """
+        sql = """
             SELECT p.id, p.title, p.description, p.source_file_name, p.source_file_path,
                    1 - (p.embedding <=> %s) AS similarity
             FROM processes p
             WHERE p.embedding IS NOT NULL
-            ORDER BY p.embedding <=> %s
-            LIMIT %s
-            """,
-            (vec, vec, limit),
-        ).fetchall()
+        """
+        params: list[object] = [vec]
+        if process_id is not None:
+            sql += " AND p.id = %s"
+            params.append(process_id)
+        sql += " ORDER BY p.embedding <=> %s LIMIT %s"
+        params.extend([vec, limit])
+        rows = self._conn.execute(sql, params).fetchall()
         keys = [
             "id", "title", "description", "source_file_name", "source_file_path",
             "similarity",
         ]
         return [dict(zip(keys, r)) for r in rows]
 
-    def search_chunks(self, query_vec: np.ndarray, limit: int = 5) -> list[dict]:
+    def search_chunks(
+        self,
+        query_vec: np.ndarray,
+        limit: int = 5,
+        process_id: int | None = None,
+    ) -> list[dict]:
+        """Векторный поиск по чанкам; при заданном process_id — только чанки этого процесса."""
         vec = np.asarray(query_vec, dtype=np.float32)
-        rows = self._conn.execute(
-            """
+        sql = """
             SELECT c.id, c.step_id, c.order_number, c.content,
                    1 - (c.embedding <=> %s) AS similarity,
                    s.order_number AS step_order, s.title AS step_title,
@@ -328,11 +341,14 @@ class KnowledgeStore:
             JOIN steps s ON s.id = c.step_id
             JOIN processes p ON p.id = s.process_id
             WHERE c.embedding IS NOT NULL
-            ORDER BY c.embedding <=> %s
-            LIMIT %s
-            """,
-            (vec, vec, limit),
-        ).fetchall()
+        """
+        params: list[object] = [vec]
+        if process_id is not None:
+            sql += " AND s.process_id = %s"
+            params.append(process_id)
+        sql += " ORDER BY c.embedding <=> %s LIMIT %s"
+        params.extend([vec, limit])
+        rows = self._conn.execute(sql, params).fetchall()
         keys = [
             "id", "step_id", "order_number", "content", "similarity", "step_order",
             "step_title", "process_id", "process_title", "source_file_name",

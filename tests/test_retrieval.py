@@ -279,6 +279,56 @@ def test_db_error_is_not_not_found(settings: Settings) -> None:
     raise AssertionError("техническая ошибка не должна превращаться в результат поиска")
 
 
+# ---------- 8. поиск в рамках процесса (process_id) ----------
+
+
+@test
+def test_scoped_step_returns_only_process(settings: Settings) -> None:
+    res = retrieve("как добавить продукцию", "step", limit=5, process_id=4, settings=settings)
+    assert res.status == "success", res.message
+    assert res.process_id == 4
+    assert res.chunks, "нет найденных фрагментов"
+    assert all(c.process_id == 4 for c in res.chunks), {c.process_id for c in res.chunks}
+    assert all(s.process_id == 4 for s in res.steps), {s.process_id for s in res.steps}
+
+
+@test
+def test_scoped_overview_returns_only_process(settings: Settings) -> None:
+    res = retrieve("как оформить производство без заказа", "overview", limit=5, process_id=3, settings=settings)
+    assert res.status == "success", res.message
+    assert res.process_id == 3
+    assert res.processes, "нет найденных процессов"
+    assert all(p.id == 3 for p in res.processes), [p.id for p in res.processes]
+    assert res.source_files and all(f.process_id == 3 for f in res.source_files)
+
+
+@test
+def test_scoped_search_can_be_empty(settings: Settings) -> None:
+    res = retrieve("рецепт борща", "step", limit=5, process_id=3, settings=settings)
+    assert res.status == "not_found", res.status
+    assert "рамках выбранного процесса" in res.message, res.message
+    assert res.process_id == 3
+
+
+@test
+def test_global_search_not_limited(settings: Settings) -> None:
+    res = retrieve("как оформить производство без заказа", "overview", limit=5, settings=settings)
+    assert res.status == "success", res.message
+    assert res.process_id is None
+    assert len({p.id for p in res.processes}) >= 2, "глобальный поиск должен возвращать разные процессы"
+
+
+@test
+def test_invalid_process_id(settings: Settings) -> None:
+    for bad in (0, -1, True):
+        try:
+            retrieve("как добавить продукцию", "step", process_id=bad, settings=settings)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"process_id={bad!r} должен вызывать ValueError")
+
+
 # ---------- запуск ----------
 
 

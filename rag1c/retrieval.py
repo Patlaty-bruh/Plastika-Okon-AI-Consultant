@@ -17,6 +17,10 @@
 Ситуация «ничего не найдено» — это `status="not_found"` (не исключение).
 Технические ошибки (embedding, подключение к БД, SQL, формат вектора) логируются и
 пробрасываются как `RetrievalError` с сохранением исходной причины (`raise ... from exc`).
+
+Поиск можно ограничить конкретным процессом (`process_id`): тогда вектора сравниваются только
+внутри этого процесса (для `overview` — сам процесс, для `step`/`detail` — его чанки), и результаты
+из других процессов в выдачу не попадают. Если `process_id` не задан — поиск идёт по всей базе.
 """
 
 from __future__ import annotations
@@ -110,6 +114,7 @@ class RetrievalResult:
     depth: str
     query: str
     message: str
+    process_id: int | None = None  # процесс, которым был ограничен поиск (None — вся база)
     processes: list[RetrievedProcess] = field(default_factory=list)
     chunks: list[RetrievedChunk] = field(default_factory=list)
     steps: list[RetrievedStep] = field(default_factory=list)
@@ -122,6 +127,7 @@ class RetrievalResult:
             "depth": self.depth,
             "query": self.query,
             "message": self.message,
+            "process_id": self.process_id,
             "processes": [asdict(p) for p in self.processes],
             "chunks": [asdict(c) for c in self.chunks],
             "steps": [asdict(s) for s in self.steps],
@@ -190,9 +196,17 @@ def _open_store(settings: Settings) -> KnowledgeStore:
 # ---------- поиск ----------
 
 
-def _not_found(depth: str, query: str, message: str) -> RetrievalResult:
+def _not_found(depth: str, query: str, message: str, process_id: int | None = None) -> RetrievalResult:
     log.info("Поиск (%s) по запросу %r: ничего не найдено", depth, query)
-    return RetrievalResult(status="not_found", depth=depth, query=query, message=message)
+    return RetrievalResult(
+        status="not_found", depth=depth, query=query, message=message, process_id=process_id
+    )
+
+
+def _scope_suffix(process_id: int | None) -> str:
+    if process_id is None:
+        return ""
+    return f" в рамках выбранного процесса (process_id={process_id})"
 
 
 def _search_processes(
@@ -201,15 +215,19 @@ def _search_processes(
     query: str,
     limit: int,
     min_similarity: float,
+    process_id: int | None,
 ) -> RetrievalResult:
-    hits = _storage_call("поиск процессов", store.search_processes, vector, limit=limit)
+    hits = _storage_call(
+        "поиск процессов", store.search_processes, vector, limit=limit, process_id=process_id
+    )
     hits = [h for h in hits if h["similarity"] >= min_similarity]
     if not hits:
         return _not_found(
             "overview",
             query,
-            f"По запросу «{query}» подходящих процессов не найдено "
+            f"По запросу «{query}» подходящих процессов не найдено{_scope_suffix(process_id)} "
             f"(порог сходства {min_similarity:.2f}). Уточните формулировку или название операции в 1С.",
+            process_id,
         )
     processes = [
         RetrievedProcess(
@@ -238,6 +256,7 @@ def _search_processes(
             f"Найдено процессов: {len(processes)} "
             f"(лучшее совпадение {hits[0]['similarity']:.3f})."
         ),
+        process_id=process_id,
         processes=processes,
         source_files=source_files,
     )
@@ -250,15 +269,19 @@ def _search_chunks(
     depth: str,
     limit: int,
     min_similarity: float,
+    process_id: int | None,
 ) -> RetrievalResult:
-    hits = _storage_call("поиск чанков", store.search_chunks, vector, limit=limit)
+    hits = _storage_call(
+        "поиск чанков", store.search_chunks, vector, limit=limit, process_id=process_id
+    )
     hits = [h for h in hits if h["similarity"] >= min_similarity]
     if not hits:
         return _not_found(
             depth,
             query,
-            f"По запросу «{query}» подходящих фрагментов документации не найдено "
+            f"По запросу «{query}» подходящих фрагментов документации не найдено{_scope_suffix(process_id)} "
             f"(порог сходства {min_similarity:.2f}). Уточните формулировку или название операции в 1С.",
+            process_id,
         )
 
     chunks = [
@@ -347,6 +370,7 @@ def _search_chunks(
         depth=depth,
         query=query,
         message=message,
+        process_id=process_id,
         processes=processes,
         chunks=chunks,
         steps=steps,
@@ -361,6 +385,7 @@ def retrieve(
     *,
     limit: int | None = None,
     min_similarity: float | None = None,
+    process_id: int | None = None,
     settings: Settings | None = None,
     embedder: Embedder | None = None,
     store: KnowledgeStore | None = None,
@@ -371,12 +396,15 @@ def retrieve(
     :param depth: `overview` | `step` | `detail` — глубина извлечения данных.
     :param limit: число результатов векторного поиска (по умолчанию 5/5/3 для overview/step/detail).
     :param min_similarity: минимальная косинусная близость (по умолчанию из настроек).
+    :param process_id: ограничить поиск одним процессом (None — поиск по всей базе).
     :param settings: настройки; по умолчанию читаются из `.env`.
     :param embedder: готовый `Embedder` (иначе берётся общий из `get_embedder`).
     :param store: готовое подключение `KnowledgeStore` (иначе открывается и закрывается здесь).
     """
     if depth not in DEPTHS:
         raise ValueError(f"Неизвестная глубина поиска: {depth!r}. Допустимо: {', '.join(DEPTHS)}")
+    if process_id is not None and (isinstance(process_id, bool) or not isinstance(process_id, int) or process_id <= 0):
+        raise ValueError(f"process_id должен быть положительным целым числом или None: {process_id!r}")
     settings = settings or Settings()
     limit = DEFAULT_LIMITS[depth] if limit is None else limit
     if limit <= 0:
@@ -385,7 +413,7 @@ def retrieve(
 
     text = (query or "").strip()
     if not text:
-        return _not_found(depth, query or "", "Пустой запрос: нечего искать.")
+        return _not_found(depth, query or "", "Пустой запрос: нечего искать.", process_id)
 
     embedder = embedder or get_embedder(settings)
     vector = _embed_query(embedder, text, settings.embedding_dim)
@@ -394,15 +422,15 @@ def retrieve(
     store = _open_store(settings) if own_store else store
     try:
         if depth == "overview":
-            result = _search_processes(store, vector, text, limit, threshold)
+            result = _search_processes(store, vector, text, limit, threshold, process_id)
         else:
-            result = _search_chunks(store, vector, text, depth, limit, threshold)
+            result = _search_chunks(store, vector, text, depth, limit, threshold, process_id)
     finally:
         if own_store:
             store.close()
     log.info(
-        "Поиск (%s) по запросу %r: status=%s, процессов=%d, чанков=%d, шагов=%d, изображений=%d",
-        depth, text, result.status, len(result.processes), len(result.chunks),
+        "Поиск (%s, process_id=%s) по запросу %r: status=%s, процессов=%d, чанков=%d, шагов=%d, изображений=%d",
+        depth, process_id, text, result.status, len(result.processes), len(result.chunks),
         len(result.steps), len(result.images),
     )
     return result

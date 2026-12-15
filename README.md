@@ -80,8 +80,37 @@ rem переиндексировать принудительно
 .venv\Scripts\python tests\test_retrieval.py
 ```
 
-`retrieve(query, depth, *, limit, min_similarity, settings, embedder, store)` возвращает `RetrievalResult`
-(`status`, `depth`, `query`, `message`, `processes`, `chunks`, `steps`, `images`, `source_files`, `to_dict()`).
+`retrieve(query, depth, *, limit, min_similarity, process_id=None, settings, embedder, store)` возвращает
+`RetrievalResult` (`status`, `depth`, `query`, `message`, `process_id`, `processes`, `chunks`, `steps`,
+`images`, `source_files`, `to_dict()`). `process_id` ограничивает поиск одним процессом; CLI:
+`main.py retrieve "..." --process-id 4`. Если процесс не задан — поиск идёт по всей базе.
+
+## Диалоговый агент (`agent/`)
+
+```python
+from agent import DocAgent
+
+agent = DocAgent()  # ключ DeepSeek берётся из .env (DEEPSEEK_API)
+result = await agent.process_message(
+    "Как добавить продукцию?",
+    history=[{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}],
+    state={"current_topic": {"title": "Производство без заказа", "process_id": 4}},
+)
+result.status      # "success" | "clarification" | "not_found"
+result.message     # текст ответа (или уточняющий вопрос)
+result.attachments # [Attachment(type="image"|"file", path=..., description=...)]
+result.state       # {"current_topic": {"title": ..., "process_id": ...}} — вернуть в state следующего запроса
+```
+
+Агент не хранит историю и сессии: `history` (последние `AGENT_HISTORY_LIMIT=20` сообщений) и `state`
+передаёт backend, он же сохраняет их у себя. Обработка сообщения: LLM №1 (`analyzer`) → `SearchPlan`
+(нужен ли поиск, нужно ли уточнение, тема, глубина `overview|step|detail`, `process_id`, до 3 запросов) →
+обычный Python (`executor` вызывает `retrieve`, объединяет результаты) → LLM №2 (`response_generator`)
+пишет ответ строго по найденным материалам. Уточнение и вопрос без RAG — без поиска.
+
+```bat
+.venv\Scripts\python tests\test_agent.py
+```
 Глубины:
 
 | Глубина | Поиск | Что возвращается |

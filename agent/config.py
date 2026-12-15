@@ -1,0 +1,50 @@
+"""Настройки LLM-агента (DeepSeek через OpenAI-совместимый API).
+
+API-ключ берётся из существующего `.env` (переменная `DEEPSEEK_API`) и хранится как `SecretStr`:
+он не попадает ни в логи, ни в repr настроек.
+"""
+
+from __future__ import annotations
+
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from agent.errors import AgentConfigError
+from rag1c.config import PROJECT_ROOT
+
+
+class AgentSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=PROJECT_ROOT / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # ключ DeepSeek из .env (переменная DEEPSEEK_API)
+    deepseek_api: SecretStr | None = None
+
+    llm_base_url: str = "https://api.deepseek.com/v1"
+    llm_model: str = "deepseek-chat"
+    llm_temperature: float = 0.0
+    llm_timeout_seconds: float = 60.0
+    llm_max_retries: int = 2
+
+    # сколько последних сообщений истории учитывать
+    history_limit: int = 20
+    # ограничения на вложения в ответе агента
+    max_images_in_answer: int = 5
+    max_source_files_in_answer: int = 3
+
+    @property
+    def api_key(self) -> str:
+        """API-ключ DeepSeek; ошибка конфигурации, если ключ не задан."""
+        if self.deepseek_api is None:
+            raise AgentConfigError(
+                "Не задан API-ключ DeepSeek: добавьте переменную DEEPSEEK_API в .env"
+            )
+        value = self.deepseek_api.get_secret_value().strip()
+        if not value:
+            raise AgentConfigError(
+                "Пустой API-ключ DeepSeek: проверьте переменную DEEPSEEK_API в .env"
+            )
+        return value
