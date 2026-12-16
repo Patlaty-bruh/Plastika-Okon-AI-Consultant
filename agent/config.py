@@ -43,6 +43,19 @@ class AgentSettings(BaseSettings):
     # исходные документы — не больше N (и только на вопрос о процессе в целом)
     max_source_files_in_answer: int = 3
 
+    # --- Opik: трассировка узлов агента и вызовов LLM (включается, если задан OPIK_API_KEY) ---
+    opik_api_key: SecretStr | None = None
+    opik_project_name: str = "consultant-rag"
+    opik_enabled: bool = True
+
+    @property
+    def opik_api_key_value(self) -> str | None:
+        """Ключ Opik в виде строки или None (пустой ключ = трассировка выключена)."""
+        if self.opik_api_key is None:
+            return None
+        value = self.opik_api_key.get_secret_value().strip()
+        return value or None
+
     @property
     def api_key(self) -> str:
         """API-ключ DeepSeek; ошибка конфигурации, если ключ не задан."""

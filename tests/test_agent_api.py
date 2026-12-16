@@ -5,6 +5,11 @@
 
 from __future__ import annotations
 
+import os
+
+# Тесты не должны отправлять трассировку Opik в реальный проект.
+os.environ["OPIK_ENABLED"] = "false"
+
 import sys
 from pathlib import Path
 

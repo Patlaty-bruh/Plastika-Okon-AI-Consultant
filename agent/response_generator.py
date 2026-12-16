@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from agent import tracing
 from agent.analyzer import format_history, load_json_object
 from agent.errors import AgentLLMError
 from agent.executor import ExecutionResult, format_retrieved_materials
@@ -43,14 +44,29 @@ async def generate_answer(
     """Ответ по найденным материалам документации."""
     instruction = DEPTH_INSTRUCTIONS.get(plan.depth, DEPTH_INSTRUCTIONS["step"])
     system = ANSWER_SYSTEM.format(instruction=instruction)
+    materials = format_retrieved_materials(execution)
     user = ANSWER_USER_TEMPLATE.format(
         history=format_history(history),
         message=message,
         depth=plan.depth,
-        materials=format_retrieved_materials(execution),
+        materials=materials,
     )
-    raw = await llm.complete_json(system, user)
-    return parse_answer(raw)
+    with tracing.span(
+        "response_generator",
+        input={
+            "message": message,
+            "depth": plan.depth,
+            "history": [m.model_dump() for m in history],
+            "materials_chars": len(materials),
+            "steps": len(execution.steps),
+            "chunks": len(execution.chunks),
+            "processes": len(execution.processes),
+        },
+    ) as node:
+        raw = await llm.complete_json(system, user)
+        answer = parse_answer(raw)
+        node.update(output={"found": answer.found, "answer": answer.text})
+        return answer
 
 
 def parse_answer(raw_text: str) -> AnswerResult:
@@ -78,4 +94,10 @@ async def generate_smalltalk_answer(
         history=format_history(history),
         message=message,
     )
-    return await llm.complete(SMALLTALK_SYSTEM, user)
+    with tracing.span(
+        "smalltalk",
+        input={"message": message, "history": [m.model_dump() for m in history]},
+    ) as node:
+        answer = await llm.complete(SMALLTALK_SYSTEM, user)
+        node.update(output={"answer": answer})
+        return answer

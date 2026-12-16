@@ -7,6 +7,7 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
+from agent import tracing
 from agent.catalog import ProcessCatalog
 from agent.config import AgentSettings
 from agent.errors import AgentLLMError
@@ -60,15 +61,26 @@ async def build_search_plan(
     """Запросить у LLM план поиска и провалидировать его; при ошибке — одна попытка исправления."""
     catalog = process_catalog()
     base_prompt = build_analyzer_user_prompt(message, history, state, catalog)
-
-    raw = await llm.complete_json(ANALYZER_SYSTEM, base_prompt)
-    try:
-        return parse_search_plan(raw, catalog)
-    except AgentLLMError as first_error:
-        log.warning("План поиска не прошёл проверку: %s — повторяю запрос", first_error)
-        repair_prompt = ANALYZER_REPAIR_TEMPLATE.format(base=base_prompt, error=first_error)
-        raw_retry = await llm.complete_json(ANALYZER_SYSTEM, repair_prompt)
-        return parse_search_plan(raw_retry, catalog)
+    with tracing.span(
+        "analyzer",
+        input={
+            "message": message,
+            "history": [m.model_dump() for m in history],
+            "state": state.to_dict(),
+            "catalog_size": len(catalog),
+        },
+        metadata={"llm_model": settings.llm_model},
+    ) as node:
+        raw = await llm.complete_json(ANALYZER_SYSTEM, base_prompt)
+        try:
+            plan = parse_search_plan(raw, catalog)
+        except AgentLLMError as first_error:
+            log.warning("План поиска не прошёл проверку: %s — повторяю запрос", first_error)
+            repair_prompt = ANALYZER_REPAIR_TEMPLATE.format(base=base_prompt, error=first_error)
+            raw_retry = await llm.complete_json(ANALYZER_SYSTEM, repair_prompt)
+            plan = parse_search_plan(raw_retry, catalog)
+        node.update(output={"plan": plan.model_dump()})
+        return plan
 
 
 def parse_search_plan(raw_text: str, catalog: Sequence[ProcessRef]) -> SearchPlan:

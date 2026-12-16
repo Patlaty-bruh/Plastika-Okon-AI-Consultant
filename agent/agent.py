@@ -7,6 +7,7 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
+from agent import tracing
 from agent.analyzer import build_search_plan
 from agent.catalog import ProcessCatalog, get_process_catalog
 from agent.config import AgentSettings
@@ -69,6 +70,7 @@ class DocAgent:
         self._settings = settings or Settings()
         self._agent_settings = agent_settings or AgentSettings()
         self._llm = llm or DeepSeekLLM(self._agent_settings)
+        tracing.configure_tracing(self._agent_settings)
         self._retrieval = retrieval
         self._process_catalog: ProcessCatalog = process_catalog or (
             lambda: get_process_catalog(self._settings)
@@ -88,16 +90,29 @@ class DocAgent:
         :return: `AgentResult` со статусом, текстом, вложениями и обновлённым состоянием.
         """
         timeout = self._agent_settings.message_timeout_seconds
-        try:
-            async with asyncio.timeout(timeout):
-                return await self._process_message(message, history, state)
-        except TimeoutError:
-            log.error("Обработка сообщения превысила лимит %s с", timeout)
-            return AgentResult(
-                status="not_found",
-                message=DEFAULT_TIMEOUT_MESSAGE,
-                state=normalize_state(state),
-            )
+        with tracing.trace(
+            "process_message",
+            input={
+                "message": message,
+                "history": _history_for_trace(history),
+                "state": _state_for_trace(state),
+            },
+            # досылаем трассу сразу после ответа, чтобы она сразу появилась в Opik
+            flush=True,
+        ) as trace_node:
+            try:
+                async with asyncio.timeout(timeout):
+                    result = await self._process_message(message, history, state)
+            except TimeoutError:
+                log.error("Обработка сообщения превысила лимит %s с", timeout)
+                result = AgentResult(
+                    status="not_found",
+                    message=DEFAULT_TIMEOUT_MESSAGE,
+                    state=normalize_state(state),
+                )
+                trace_node.update(metadata={"timeout": True, "timeout_seconds": timeout})
+            trace_node.update(output=result.to_dict())
+            return result
 
     async def _process_message(
         self,
@@ -155,7 +170,15 @@ class DocAgent:
                 plan.process_id,
             )
             global_plan = plan.model_copy(update={"process_id": None})
-            execution = await execute_plan(global_plan, settings=self._settings, retrieval=self._retrieval)
+            with tracing.span(
+                "fallback_global_search",
+                input={"process_id": plan.process_id, "queries": list(plan.queries)},
+                metadata={"reason": f"scoped search: {execution.status}"},
+            ) as fallback_node:
+                execution = await execute_plan(global_plan, settings=self._settings, retrieval=self._retrieval)
+                fallback_node.update(
+                    output={"status": execution.status, "processes": len(execution.processes)}
+                )
             if execution.status == "success" and execution.processes:
                 top = max(execution.processes, key=lambda p: p.similarity)
                 fallback_topic = CurrentTopic(title=top.title, process_id=top.id)
@@ -190,3 +213,25 @@ class DocAgent:
             attachments=attachments,
             state=new_state,
         )
+
+
+def _history_for_trace(history: Sequence["Message | dict[str, Any]"] | None) -> list[dict[str, Any]]:
+    """История диалога для входных данных трассы (без падения на невалидных элементах)."""
+    items: list[dict[str, Any]] = []
+    for item in history or []:
+        if isinstance(item, Message):
+            items.append(item.model_dump())
+        elif isinstance(item, dict):
+            items.append(item)
+        else:
+            items.append({"content": str(item)})
+    return items
+
+
+def _state_for_trace(state: "AgentState | dict[str, Any] | None") -> dict[str, Any] | None:
+    """Состояние диалога для входных данных трассы."""
+    if isinstance(state, AgentState):
+        return state.to_dict()
+    if isinstance(state, dict):
+        return state
+    return None

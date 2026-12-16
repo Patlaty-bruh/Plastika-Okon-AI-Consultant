@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from agent import tracing
 from agent.schemas import Attachment, SearchPlan
 from rag1c.config import PROJECT_ROOT, Settings
 from rag1c.retrieval import (
@@ -66,22 +67,82 @@ async def execute_plan(
     Технические ошибки поиска (RetrievalError) не перехватываются и пробрасываются выше.
     """
     result = ExecutionResult(depth=plan.depth, process_id=plan.process_id, queries=list(plan.queries))
-    if not plan.needs_rag or not plan.queries:
-        result.messages.append("Поисковые запросы не заданы — искать нечего.")
+    with tracing.span(
+        "executor",
+        input={
+            "depth": plan.depth,
+            "process_id": plan.process_id,
+            "needs_rag": plan.needs_rag,
+            "queries": list(plan.queries),
+        },
+    ) as node:
+        if not plan.needs_rag or not plan.queries:
+            result.messages.append("Поисковые запросы не заданы — искать нечего.")
+            node.update(output=_execution_summary(result))
+            return result
+
+        for query, partial in await _run_queries(plan, settings=settings, retrieval=retrieval, limit=limit):
+            log.info(
+                "Executor: запрос %r (depth=%s, process_id=%s) -> %s",
+                query, plan.depth, plan.process_id, partial.status,
+            )
+            _merge_result(result, partial)
+
+        _sort_result(result)
+        result.status = "success" if result.has_materials() else "not_found"
+        if result.status == "not_found" and not result.messages:
+            result.messages.append("По вашему запросу в документации ничего не найдено.")
+        node.update(output=_execution_summary(result))
         return result
 
-    for query, partial in await _run_queries(plan, settings=settings, retrieval=retrieval, limit=limit):
-        log.info(
-            "Executor: запрос %r (depth=%s, process_id=%s) -> %s",
-            query, plan.depth, plan.process_id, partial.status,
-        )
-        _merge_result(result, partial)
 
-    _sort_result(result)
-    result.status = "success" if result.has_materials() else "not_found"
-    if result.status == "not_found" and not result.messages:
-        result.messages.append("По вашему запросу в документации ничего не найдено.")
-    return result
+def _execution_summary(result: ExecutionResult) -> dict[str, Any]:
+    """Краткий итог поиска для трассировки (без полных текстов шагов и чанков)."""
+    return {
+        "status": result.status,
+        "processes": [
+            {"id": p.id, "title": p.title, "similarity": round(p.similarity, 4)}
+            for p in result.processes[:5]
+        ],
+        "steps": [
+            {
+                "id": s.id,
+                "process_id": s.process_id,
+                "order_number": s.order_number,
+                "title": s.title,
+                "similarity": round(s.similarity or 0.0, 4),
+            }
+            for s in result.steps[:10]
+        ],
+        "chunks": len(result.chunks),
+        "images": len(result.images),
+        "source_files": [f.source_file_name for f in result.source_files],
+        "messages": list(result.messages),
+    }
+
+
+def _retrieval_summary(partial: RetrievalResult) -> dict[str, Any]:
+    """Краткий итог одного поискового запроса для трассировки."""
+    return {
+        "status": partial.status,
+        "processes": [
+            {"id": p.id, "title": p.title, "similarity": round(p.similarity, 4)}
+            for p in partial.processes[:5]
+        ],
+        "steps": [
+            {
+                "id": s.id,
+                "order_number": s.order_number,
+                "title": s.title,
+                "similarity": round(s.similarity or 0.0, 4),
+            }
+            for s in partial.steps[:10]
+        ],
+        "chunks": len(partial.chunks),
+        "images": len(partial.images),
+        "source_files": [f.source_file_name for f in partial.source_files],
+        "message": partial.message,
+    }
 
 
 async def _run_queries(
@@ -98,26 +159,48 @@ async def _run_queries(
     по одному запросу — так работают заглушки.
     """
     if retrieval is retrieve:
-        partials = await asyncio.to_thread(
-            retrieve_many,
-            plan.queries,
-            plan.depth,
-            limit=limit,
-            process_id=plan.process_id,
-            settings=settings,
-        )
+        with tracing.span(
+            "retrieval_batch",
+            input={
+                "queries": list(plan.queries),
+                "depth": plan.depth,
+                "process_id": plan.process_id,
+            },
+        ) as node:
+            partials = await asyncio.to_thread(
+                retrieve_many,
+                plan.queries,
+                plan.depth,
+                limit=limit,
+                process_id=plan.process_id,
+                settings=settings,
+            )
+            for query, partial in zip(plan.queries, partials):
+                with tracing.span(
+                    f"retrieval: {query}",
+                    type="tool",
+                    input={"query": query, "depth": plan.depth, "process_id": plan.process_id},
+                ) as query_node:
+                    query_node.update(output=_retrieval_summary(partial))
+            node.update(output={"results": [_retrieval_summary(p) for p in partials]})
         return list(zip(plan.queries, partials))
 
     results: list[tuple[str, RetrievalResult]] = []
     for query in plan.queries:
-        partial = await asyncio.to_thread(
-            retrieval,
-            query,
-            plan.depth,
-            limit=limit,
-            process_id=plan.process_id,
-            settings=settings,
-        )
+        with tracing.span(
+            f"retrieval: {query}",
+            type="tool",
+            input={"query": query, "depth": plan.depth, "process_id": plan.process_id},
+        ) as query_node:
+            partial = await asyncio.to_thread(
+                retrieval,
+                query,
+                plan.depth,
+                limit=limit,
+                process_id=plan.process_id,
+                settings=settings,
+            )
+            query_node.update(output=_retrieval_summary(partial))
         results.append((query, partial))
     return results
 

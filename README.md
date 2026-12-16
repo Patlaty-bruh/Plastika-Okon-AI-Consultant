@@ -156,6 +156,30 @@ result.state       # {"current_topic": {"title": ..., "process_id": ...}} — в
 - `not_found` возвращается, если поиск ничего не нашёл **или** LLM №2 ответила `found=false`
   (в найденных материалах нет ответа); в последнем случае `message` — ответ LLM №2, вложений нет.
 
+### Трассировка Opik
+
+Если в `.env` заданы `OPIK_API_KEY` и `OPIK_PROJECT_NAME` (и `OPIK_ENABLED` не `false`), агент
+отправляет в Opik одну трассу `process_message` на каждое сообщение пользователя. Дерево узлов
+(`agent/tracing.py`):
+
+- `process_message` — вход `message`, `history`, `state`; выход — весь `AgentResult`
+  (`status`, `message`, `attachments`, `state`); при таймауте к `metadata` добавляется `timeout=true`;
+- `analyzer` — вход `message`, `history`, `state`, `catalog_size`; выход — `plan` (`SearchPlan`);
+  внутри — дочерние спаны LLM `analyzer.llm`;
+- `executor` — вход `depth`, `process_id`, `needs_rag`, `queries`; выход — сводка найденного
+  (статус, процессы, шаги, фрагменты, изображения, исходные файлы, сообщения); внутри —
+  `retrieval_batch` (батч поиска) и `retrieval: <запрос>` (тип `tool`, результат по каждому запросу);
+- `fallback_global_search` — повторный поиск по всей базе, если в рамках процесса ничего не нашлось;
+- `response_generator` — вход `message`, `depth`, `history`, размеры материалов; выход `{found, answer}`;
+  внутри — LLM `response_generator.llm`; для вопроса без RAG — `smalltalk` + `smalltalk.llm`.
+- `*.llm` (тип `llm`) — вход `system`/`user`/`json_mode`, выход `response`, модель `deepseek-chat`
+  и `usage` (`input_tokens` / `output_tokens` / `total_tokens`).
+
+Трасса досылается сразу после ответа (`flush=True` на трассе), при остановке сервиса —
+`flush_tracing()`. Ключ не логируется. Если ключа нет, библиотека `opik` не установлена или Opik
+недоступен — агент работает как обычно (ошибки трассировки только пишутся warning'ом).
+В тестах трассировка выключается переменной `OPIK_ENABLED=false`.
+
 ```bat
 .venv\Scripts\python tests\test_agent.py
 ```
@@ -187,6 +211,48 @@ result.state       # {"current_topic": {"title": ..., "process_id": ...}} — в
   всё сообщение целиком — `AGENT_MESSAGE_TIMEOUT_SECONDS=60` (превышение → `status="not_found"` с
   сообщением «Сервис не ответил вовремя…»); БД — `POSTGRES_CONNECT_TIMEOUT=5`,
   `POSTGRES_STATEMENT_TIMEOUT_MS=10000`.
+
+### Трассировка Opik
+
+`agent/tracing.py` отправляет в Opik одну трассу на каждое сообщение пользователя:
+
+- `process_message` — вход: `message`, `history`, `state`; выход: весь `AgentResult` (`status`, `message`,
+  `attachments`, `state`); при таймауте в `metadata` пишется `timeout: true`.
+- `analyzer` — вход: сообщение, история, состояние, размер каталога; выход: план поиска (`SearchPlan`).
+- `analyzer.llm` — вызов LLM №1: `input {system, user, json_mode}`, `output {response}`, токены (`usage`), модель.
+- `executor` — вход: глубина, `process_id`, запросы; выход: сводка найденного (процессы, шаги, чанки, картинки, файлы).
+  - `retrieval_batch` (штатный `retrieve_many`) и `retrieval: <запрос>` (тип `tool`) — что нашлось по каждому запросу.
+- `fallback_global_search` — повторный поиск по всей базе, если в выбранном процессе ничего не нашлось.
+- `response_generator` — вход: сообщение, глубина, размер материалов; выход: `{found, answer}`;
+  `response_generator.llm` — вызов LLM №2. Для ответов без поиска — спан `smalltalk` и `smalltalk.llm`.
+
+Включается автоматически, если в `.env` заданы `OPIK_API_KEY` и `OPIK_PROJECT_NAME` (и `OPIK_ENABLED` не `false`).
+Трасса досылается сразу после ответа (`flush=True`), при остановке сервиса — `flush_tracing()`.
+Если ключа нет или библиотека `opik` не установлена — трассировка выключена, все вызовы становятся no-op
+и на ответ пользователю не влияют. В тестах `OPIK_ENABLED=false` выставляется принудительно.
+
+### Трассировка Opik
+
+Если в `.env` задан `OPIK_API_KEY` (и `OPIK_ENABLED` не `false`), агент отправляет в Opik
+(проект `OPIK_PROJECT_NAME`) одну трассу `process_message` на каждое сообщение пользователя:
+
+```text
+process_message            input: message, history, state → output: AgentResult (status, message, attachments, state)
+├── analyzer               input: message, history, state, catalog_size → output: SearchPlan (JSON)
+│   └── analyzer.llm       type=llm, model=deepseek-chat: input system/user, output response, usage (токены)
+├── executor               input: depth, process_id, needs_rag, queries → output: сводка найденного
+│   └── retrieval_batch    (или fallback_global_search, если поиск в рамках процесса пуст)
+│       └── retrieval: <запрос>  type=tool → output: статус, процессы, шаги, чанки, вложения
+└── response_generator     input: message, depth, materials_chars, ... → output: {found, answer}
+    └── response_generator.llm  type=llm: input system/user, output response, usage (токены)
+```
+
+- Трасса досылается сразу после ответа (`flush=True`), таймаут сообщения фиксируется в metadata
+  (`timeout=true`), при остановке сервиса (`lifespan`) вызывается `flush_tracing()`.
+- Ошибки Opik только логируются (warning) и не влияют на ответ пользователю; если `opik` не
+  установлен или ключа нет — все обёртки `agent/tracing.py` работают как no-op.
+- В тестах `tests/test_agent.py`, `tests/test_agent_api.py` трассировка принудительно отключена
+  (`OPIK_ENABLED=false`), чтобы заглушки не попадали в реальный проект.
 
 ## Docker
 
@@ -225,6 +291,8 @@ docker compose up -d --build
   получают `POSTGRES_HOST=database` / `DB_HOST=database`, `POSTGRES_PORT=5432`).
   Код принимает и `DB_*`, и `POSTGRES_*` (приоритет у `DB_*`).
 - `DEEPSEEK_API` (или `DEEPSEEK_API_KEY`) — ключ LLM.
+- `OPIK_API_KEY`, `OPIK_PROJECT_NAME`, `OPIK_ENABLED=true` — трассировка агента в Opik (если ключ пуст
+  или `OPIK_ENABLED=false` — трассировка выключена).
 - `TELEGRAM_BOT_TOKEN` — токен бота от @BotFather.
 - `TELEGRAM_POLLING_ENABLED=true` — получать сообщения через Long Polling (backend сам вызывает `getUpdates`);
   `false` — polling не запускается (удобно при локальном запуске второго
@@ -236,6 +304,8 @@ docker compose up -d --build
   бюджета агента на сообщение `AGENT_MESSAGE_TIMEOUT_SECONDS=60` (иначе backend отвалится раньше,
   чем агент вернёт свой ответ).
 - `TELEGRAM_API_BASE` — по умолчанию `https://api.telegram.org` (менять только для локальных тестов/mock).
+- `OPIK_API_KEY`, `OPIK_PROJECT_NAME`, `OPIK_ENABLED=true` — трассировка Opik (см. выше);
+  без ключа или при `OPIK_ENABLED=false` трассировка выключена.
 - Остальные параметры (эмбеддинги, retrieval, таймауты) — как в `.env.example`.
 
 ### Инициализация и обслуживание базы знаний

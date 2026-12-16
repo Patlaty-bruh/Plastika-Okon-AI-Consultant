@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from agent import tracing
 from agent.agent import DocAgent, warmup
 from agent.errors import AgentError
 from agent.schemas import AgentResult, AgentState, Message
@@ -79,7 +80,10 @@ def build_app(agent: DocAgent | None = None, settings: Settings | None = None) -
         else:
             app.state.agent = agent
         log.info("Агент готов принимать запросы")
-        yield
+        try:
+            yield
+        finally:
+            tracing.flush_tracing()
 
     app = FastAPI(title="RAG-агент по документации 1С:ERP", lifespan=lifespan)
 

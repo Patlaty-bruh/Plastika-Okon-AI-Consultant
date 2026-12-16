@@ -27,9 +27,15 @@
 
 from __future__ import annotations
 
+import os
+
+# Тесты не должны отправлять трассировку Opik в реальный проект.
+os.environ["OPIK_ENABLED"] = "false"
+
 import asyncio
 import json
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -1099,7 +1105,251 @@ def test_timeouts_are_separate_env_vars() -> None:
                 os.environ[key] = value
 
 
+
+# ---------- трассировка Opik ----------
+
+
+class _FakeOpikSpan:
+    """Узел дерева трассы-заглушки Opik."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        type: str = "general",
+        input=None,
+        output=None,
+        metadata=None,
+        model=None,
+        provider=None,
+        flush: bool = False,
+    ) -> None:
+        self.name = name
+        self.type = type
+        self.input = input
+        self.output = output
+        self.metadata = dict(metadata or {})
+        self.model = model
+        self.provider = provider
+        self.flush = flush
+        self.usage = None
+        self.children: list[_FakeOpikSpan] = []
+
+    def update(self, **patch) -> None:
+        for key, value in patch.items():
+            if key == "metadata" and value:
+                self.metadata.update(value)
+            else:
+                setattr(self, key, value)
+
+
+class _FakeOpik:
+    """Мини-заглушка библиотеки opik: держит дерево трасс и спанов в памяти."""
+
+    def __init__(self) -> None:
+        import contextvars
+        import types as _types
+
+        self.traces: list[_FakeOpikSpan] = []
+        self._stack: contextvars.ContextVar = contextvars.ContextVar("fake_opik_stack", default=())
+        self.opik_context = _types.SimpleNamespace(get_current_span_data=self._current)
+
+    def _current(self):
+        stack = self._stack.get()
+        return stack[-1] if stack else None
+
+    def set_tracing_active(self, active: bool = True) -> None:
+        pass
+
+    def flush_tracker(self, timeout=None) -> None:
+        pass
+
+    def _open(self, data: _FakeOpikSpan):
+        stack = self._stack.get()
+        if stack:
+            stack[-1].children.append(data)
+        else:
+            self.traces.append(data)
+        return self._stack.set(stack + (data,))
+
+    @contextmanager
+    def start_as_current_trace(self, name, **kwargs):
+        data = _FakeOpikSpan(
+            name,
+            input=kwargs.get("input"),
+            output=kwargs.get("output"),
+            metadata=kwargs.get("metadata"),
+            flush=bool(kwargs.get("flush", False)),
+        )
+        token = self._open(data)
+        try:
+            yield data
+        finally:
+            self._stack.reset(token)
+
+    @contextmanager
+    def start_as_current_span(self, name, **kwargs):
+        data = _FakeOpikSpan(
+            name,
+            type=kwargs.get("type", "general"),
+            input=kwargs.get("input"),
+            output=kwargs.get("output"),
+            metadata=kwargs.get("metadata"),
+            model=kwargs.get("model"),
+            provider=kwargs.get("provider"),
+        )
+        token = self._open(data)
+        try:
+            yield data
+        finally:
+            self._stack.reset(token)
+
+
+@contextmanager
+def _fake_opik_enabled():
+    """Включить трассировку с заглушкой opik (без сети); отдаёт заглушку наружу."""
+    import types as _types
+
+    from agent import tracing
+
+    fake = _FakeOpik()
+    module = _types.ModuleType("opik")
+    module.start_as_current_trace = fake.start_as_current_trace
+    module.start_as_current_span = fake.start_as_current_span
+    module.set_tracing_active = fake.set_tracing_active
+    module.flush_tracker = fake.flush_tracker
+    module.opik_context = fake.opik_context
+
+    saved_module = sys.modules.get("opik")
+    saved_configure = tracing.configure_tracing
+    saved_state = (tracing._configured, tracing._enabled, tracing._project_name)
+    sys.modules["opik"] = module
+    # DocAgent.__init__ зовёт configure_tracing — подменяем, чтобы не трогать окружение
+    tracing.configure_tracing = lambda settings, force=False: True
+    tracing._configured, tracing._enabled, tracing._project_name = True, True, "test-project"
+    try:
+        yield fake
+    finally:
+        tracing.configure_tracing = saved_configure
+        tracing._configured, tracing._enabled, tracing._project_name = saved_state
+        if saved_module is None:
+            sys.modules.pop("opik", None)
+        else:
+            sys.modules["opik"] = saved_module
+
+
+@test
+def test_opik_trace_covers_all_agent_nodes() -> None:
+    with _fake_opik_enabled() as fake:
+        llm = FakeLLM([plan_json()], answers=[answer_json("Ответ по шагам.")])
+        retrieval = FakeRetrieval(
+            lambda q, d, p: make_result(depth=d, process_id=p, processes=[sample_process()])
+        )
+        agent = make_agent(llm, retrieval)
+        result = run(
+            agent,
+            "Как добавить продукцию?",
+            history=[{"role": "user", "content": "Как оформить производство без заказа?"}],
+        )
+        assert result.status == "success", result.status
+
+    assert len(fake.traces) == 1
+    trace = fake.traces[0]
+    assert trace.name == "process_message"
+    assert trace.flush is True
+    assert trace.input["message"] == "Как добавить продукцию?"
+    assert trace.input["history"] == [
+        {"role": "user", "content": "Как оформить производство без заказа?"}
+    ]
+    assert trace.output["status"] == "success"
+    assert trace.output["message"] == "Ответ по шагам."
+    assert [child.name for child in trace.children] == ["analyzer", "executor", "response_generator"]
+
+    analyzer, executor, responder = trace.children
+    assert analyzer.input["message"] == "Как добавить продукцию?"
+    assert analyzer.input["catalog_size"] == len(CATALOG)
+    assert analyzer.output["plan"]["depth"] == "step"
+    assert analyzer.output["plan"]["queries"] == ["как добавить продукцию в производство без заказа"]
+
+    assert executor.input["queries"] == ["как добавить продукцию в производство без заказа"]
+    assert executor.output["status"] == "success"
+    assert [child.name for child in executor.children] == [
+        "retrieval: как добавить продукцию в производство без заказа"
+    ]
+    retrieval_span = executor.children[0]
+    assert retrieval_span.type == "tool"
+    assert retrieval_span.output["status"] == "success"
+
+    assert responder.input["depth"] == "step"
+    assert responder.output == {"found": True, "answer": "Ответ по шагам."}
+
+
+@test
+def test_opik_llm_span_captures_prompts_and_tokens() -> None:
+    from types import SimpleNamespace
+
+    from agent import tracing
+    from agent.llm import DeepSeekLLM
+
+    class _FakeChat:
+        def bind(self, **kwargs):
+            return self
+
+        async def ainvoke(self, messages):
+            return SimpleNamespace(
+                content='{"found": true, "answer": "ok"}',
+                usage_metadata={"input_tokens": 120, "output_tokens": 15, "total_tokens": 135},
+            )
+
+    with _fake_opik_enabled() as fake:
+        llm = DeepSeekLLM(AgentSettings())
+        llm._client = _FakeChat()  # type: ignore[assignment]
+
+        async def _call() -> str:
+            return await llm.complete_json("системный промпт", "вопрос пользователя")
+
+        with tracing.span("analyzer", input={"message": "x"}) as node:
+            text = asyncio.run(_call())
+            node.update(output={"raw": text})
+
+    assert len(fake.traces) == 1  # спаны без открытой трассы становятся верхним узлом
+    analyzer_span = fake.traces[0]
+    assert analyzer_span.name == "analyzer"
+    llm_span = analyzer_span.children[0]
+    assert llm_span.name == "analyzer.llm"
+    assert llm_span.type == "llm"
+    assert llm_span.model == "deepseek-chat"
+    assert llm_span.input == {
+        "system": "системный промпт",
+        "user": "вопрос пользователя",
+        "json_mode": True,
+    }
+    assert llm_span.output == {"response": '{"found": true, "answer": "ok"}'}
+    assert llm_span.usage == {"input_tokens": 120, "output_tokens": 15, "total_tokens": 135}
+
+
+@test
+def test_tracing_is_noop_when_disabled() -> None:
+    from agent import tracing
+
+    tracing.reset_tracing()
+    assert tracing.configure_tracing(AgentSettings(opik_enabled=False)) is False
+    tracing.reset_tracing()
+    assert tracing.configure_tracing(AgentSettings(opik_enabled=True, opik_api_key=None)) is False
+    tracing.reset_tracing()
+    assert tracing.is_enabled() is False
+    with tracing.span("noop", input={"a": 1}) as node:
+        assert node.is_active is False
+        node.update(output={"b": 2}, usage={"input_tokens": 1})
+    with tracing.trace("noop-trace") as node:
+        assert node.is_active is False
+        node.update(output={"c": 3})
+    assert tracing.current_span_name() is None
+    tracing.flush_tracing()  # при выключенной трассировке ничего не делает
+
+
 # ---------- запуск ----------
+
 
 
 def main() -> int:
