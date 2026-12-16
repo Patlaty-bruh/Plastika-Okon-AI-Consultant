@@ -11,12 +11,18 @@
   6.  Смена темы — state обновляется на новый процесс.
   7.  Вопрос без RAG (приветствие) — ответ без поиска по документации.
   8.  Несколько запросов в плане — объединение результатов без дублей.
-  9.  Ничего не найдено — статус not_found, понятное сообщение, без LLM №2.
+  9.  Ничего не найдено — статус not_found, понятное сообщение, без LLM №2 (включая повторный
+      глобальный поиск, когда в рамках выбранного процесса ничего не нашлось).
   10. Некорректный JSON от LLM №1 — повтор запроса (repair) и успешный ответ.
   11. Некорректный process_id от LLM №1 — игнорируется, поиск глобальный.
   12. Пустое сообщение — ValueError.
   13. Ошибка LLM №1 после повтора — AgentLLMError.
   14. Лимит вложений (изображений/исходных файлов) — не больше настроенного.
+  15. Сброс темы (reset_topic) на общем вопросе вне темы.
+  16. Новая тема без процесса не наследует старый process_id — поиск глобальный.
+  17. В рамках процесса ничего не нашлось — повторный поиск по всей документации и уточнение темы.
+  18. LLM №2 не нашла ответ в материалах (found=false) — not_found без вложений.
+  19. Пути вложений — абсолютные (картинки от корня проекта, документы от каталога документации).
 """
 
 from __future__ import annotations
@@ -36,6 +42,8 @@ from agent import (  # noqa: E402
     DocAgent,
     ProcessRef,
 )
+from agent.prompts import ANALYZER_SYSTEM  # noqa: E402
+from rag1c.config import PROJECT_ROOT as RAG_PROJECT_ROOT  # noqa: E402
 from rag1c.config import Settings  # noqa: E402
 from rag1c.retrieval import (  # noqa: E402
     RetrievalResult,
@@ -58,24 +66,41 @@ def test(func):
 
 
 class FakeLLM:
-    """Детерминированная заглушка LLM: очередь JSON-ответов и очередь текстовых ответов."""
+    """Детерминированная заглушка LLM (очереди ответов по ролям вызовов).
 
-    def __init__(self, json_responses: list[str], texts: list[str] | None = None) -> None:
+    `complete_json` с системным промптом анализатора (`ANALYZER_SYSTEM`) берёт ответы из
+    `json_responses`, `complete_json` для ответа пользователю — из `answers`, `complete`
+    (ответ без поиска по документации) — из `texts`.
+    """
+
+    def __init__(
+        self,
+        json_responses: list[str],
+        answers: list[str] | None = None,
+        texts: list[str] | None = None,
+    ) -> None:
         self.json_responses = list(json_responses)
-        self.texts = list(texts or ["Ответ консультанта."])
+        self.answers = list(answers) if answers is not None else [answer_json()]
+        self.texts = list(texts or ["Здравствуйте! Задайте вопрос по документации 1С:ERP."])
         self.json_prompts: list[str] = []
+        self.answer_prompts: list[str] = []
         self.text_prompts: list[str] = []
 
     async def complete_json(self, system: str, user: str) -> str:
-        self.json_prompts.append(user)
-        if not self.json_responses:
-            raise AssertionError("неожиданный дополнительный вызов LLM (json)")
-        return self.json_responses.pop(0)
+        if system == ANALYZER_SYSTEM:
+            self.json_prompts.append(user)
+            if not self.json_responses:
+                raise AssertionError("неожиданный дополнительный вызов LLM (план поиска)")
+            return self.json_responses.pop(0)
+        self.answer_prompts.append(user)
+        if not self.answers:
+            raise AssertionError("неожиданный дополнительный вызов LLM (ответ)")
+        return self.answers.pop(0)
 
     async def complete(self, system: str, user: str) -> str:
         self.text_prompts.append(user)
         if not self.texts:
-            raise AssertionError("неожиданный дополнительный вызов LLM (text)")
+            raise AssertionError("неожиданный дополнительный вызов LLM (текст)")
         return self.texts.pop(0)
 
 
@@ -103,6 +128,7 @@ def plan_json(**overrides) -> str:
         "needs_rag": True,
         "needs_clarification": False,
         "clarification_question": None,
+        "reset_topic": False,
         "current_topic": {"title": "Производство без заказа", "process_id": 4},
         "depth": "step",
         "process_id": 4,
@@ -110,6 +136,16 @@ def plan_json(**overrides) -> str:
     }
     payload.update(overrides)
     return json.dumps(payload, ensure_ascii=False)
+
+
+def answer_json(text: str = "Ответ консультанта.", *, found: bool = True) -> str:
+    """JSON-ответ LLM №2: найден ли ответ в документации и его текст."""
+    return json.dumps({"found": found, "answer": text}, ensure_ascii=False)
+
+
+def docs_abs_path(relative: str) -> str:
+    """Абсолютный путь к документу в каталоге документации (как отдают вложения)."""
+    return str((Settings().docs_dir / relative).resolve())
 
 
 def make_result(
@@ -138,10 +174,10 @@ def make_result(
     )
 
 
-def sample_process(process_id: int = 4) -> RetrievedProcess:
+def sample_process(process_id: int = 4, title: str = "Производство без заказа") -> RetrievedProcess:
     return RetrievedProcess(
         id=process_id,
-        title="Производство без заказа",
+        title=title,
         description="Описание процесса",
         source_file_name="Производство без заказа.docx",
         source_file_path="ERP/Производство без заказа.docx",
@@ -199,7 +235,7 @@ def run(agent: DocAgent, message: str, history=None, state=None) -> AgentResult:
 
 @test
 def test_question_about_process() -> None:
-    llm = FakeLLM([plan_json()], ["Чтобы добавить продукцию, откройте документ производства."])
+    llm = FakeLLM([plan_json()], [answer_json("Чтобы добавить продукцию, откройте документ производства.")])
     retrieval = FakeRetrieval(
         lambda query, depth, process_id: make_result(
             depth=depth,
@@ -232,10 +268,10 @@ def test_question_about_process() -> None:
         {"query": "как добавить продукцию в производство без заказа", "depth": "step", "process_id": 4}
     ]
     # промпт ответа содержит найденные материалы, а не только вопрос
-    assert "Нажмите «Добавить»" in llm.text_prompts[0]
-    # исходный файл приложен
+    assert "Нажмите «Добавить»" in llm.answer_prompts[0]
+    # исходный файл приложен (абсолютный путь)
     assert any(
-        a.type == "file" and a.path == "ERP/Производство без заказа 1.docx" and a.description
+        a.type == "file" and a.path == docs_abs_path("ERP/Производство без заказа 1.docx") and a.description
         for a in result.attachments
     )
 
@@ -254,7 +290,7 @@ def test_general_question_global_search() -> None:
                 queries=["как оформить производство без заказа"],
             )
         ],
-        ["Общее описание процесса."],
+        [answer_json("Общее описание процесса.")],
     )
     retrieval = FakeRetrieval(
         lambda query, depth, process_id: make_result(
@@ -297,7 +333,7 @@ def test_clarification() -> None:
     assert result.status == "clarification"
     assert result.message == "Уточните, какой документ вы оформляете?"
     assert retrieval.calls == [], "поиск не должен выполняться при уточнении"
-    assert llm.text_prompts == [], "LLM №2 не должна вызываться при уточнении"
+    assert llm.answer_prompts == [], "LLM №2 не должна вызываться при уточнении"
     assert result.state.current_topic is None
     assert result.attachments == []
 
@@ -307,7 +343,7 @@ def test_clarification() -> None:
 
 @test
 def test_user_answers_clarification() -> None:
-    llm = FakeLLM([plan_json()], ["Инструкция по шагу."])
+    llm = FakeLLM([plan_json()], [answer_json("Инструкция по шагу.")])
     retrieval = FakeRetrieval(
         lambda query, depth, process_id: make_result(
             depth=depth, process_id=process_id, processes=[sample_process()], source_files=sample_files()
@@ -333,7 +369,7 @@ def test_user_answers_clarification() -> None:
 
 @test
 def test_follow_up_keeps_topic() -> None:
-    llm = FakeLLM([plan_json()], ["Настройка находится в разделе «Нормативы»."])
+    llm = FakeLLM([plan_json()], [answer_json("Настройка находится в разделе «Нормативы».")])
     retrieval = FakeRetrieval(
         lambda query, depth, process_id: make_result(
             depth=depth, process_id=process_id, processes=[sample_process()], source_files=sample_files()
@@ -370,7 +406,7 @@ def test_topic_change() -> None:
                 queries=["как закрыть месяц в 1С"],
             )
         ],
-        ["Закрытие месяца выполняется через «Закрытие месяца»."],
+        [answer_json("Закрытие месяца выполняется через «Закрытие месяца».")],
     )
     retrieval = FakeRetrieval(
         lambda query, depth, process_id: make_result(
@@ -402,7 +438,7 @@ def test_smalltalk_without_rag() -> None:
                 queries=[],
             )
         ],
-        ["Здравствуйте! Задайте вопрос по документации 1С:ERP."],
+        texts=["Здравствуйте! Задайте вопрос по документации 1С:ERP."],
     )
     retrieval = FakeRetrieval(lambda query, depth, process_id: make_result())
     agent = make_agent(llm, retrieval)
@@ -422,7 +458,7 @@ def test_smalltalk_without_rag() -> None:
 def test_multiple_queries_merge() -> None:
     llm = FakeLLM(
         [plan_json(queries=["добавить продукцию", "указать количество продукции"])],
-        ["Ответ по двум запросам."],
+        [answer_json("Ответ по двум запросам.")],
     )
 
     def factory(query, depth, process_id):
@@ -455,7 +491,7 @@ def test_multiple_queries_merge() -> None:
     assert [c["query"] for c in retrieval.calls] == ["добавить продукцию", "указать количество продукции"]
     # результат объединён без дублей
     assert len(result.attachments) == 1
-    assert llm.text_prompts  # ответ сформирован
+    assert llm.answer_prompts  # ответ сформирован
 
 
 # ---------- 9. ничего не найдено ----------
@@ -463,7 +499,7 @@ def test_multiple_queries_merge() -> None:
 
 @test
 def test_not_found() -> None:
-    llm = FakeLLM([plan_json()], [])
+    llm = FakeLLM([plan_json()], answers=[])
     retrieval = FakeRetrieval(
         lambda query, depth, process_id: make_result(
             status="not_found",
@@ -478,7 +514,7 @@ def test_not_found() -> None:
 
     assert result.status == "not_found"
     assert "не удалось найти" in result.message
-    assert llm.text_prompts == [], "при отсутствии материалов LLM №2 не вызывается"
+    assert llm.answer_prompts == [], "при отсутствии материалов LLM №2 не вызывается"
     assert result.attachments == []
     # тема из плана всё равно сохранена в state
     assert result.state.current_topic is not None
@@ -489,7 +525,7 @@ def test_not_found() -> None:
 
 @test
 def test_invalid_json_then_repair() -> None:
-    llm = FakeLLM(["не JSON", plan_json()], ["Ответ после исправления."])
+    llm = FakeLLM(["не JSON", plan_json()], [answer_json("Ответ после исправления.")])
     retrieval = FakeRetrieval(
         lambda query, depth, process_id: make_result(
             depth=depth, process_id=process_id, processes=[sample_process()], source_files=sample_files()
@@ -518,7 +554,7 @@ def test_unknown_process_id_ignored() -> None:
                 queries=["как оформить производство без заказа"],
             )
         ],
-        ["Ответ."],
+        [answer_json("Ответ.")],
     )
     retrieval = FakeRetrieval(
         lambda query, depth, process_id: make_result(
@@ -539,7 +575,7 @@ def test_unknown_process_id_ignored() -> None:
 
 @test
 def test_empty_message() -> None:
-    llm = FakeLLM([], [])
+    llm = FakeLLM([], answers=[])
     retrieval = FakeRetrieval(lambda query, depth, process_id: make_result())
     agent = make_agent(llm, retrieval)
 
@@ -556,7 +592,7 @@ def test_empty_message() -> None:
 
 @test
 def test_llm_error_after_retry() -> None:
-    llm = FakeLLM(["не JSON", "снова не JSON"], [])
+    llm = FakeLLM(["не JSON", "снова не JSON"], answers=[])
     retrieval = FakeRetrieval(lambda query, depth, process_id: make_result())
     agent = make_agent(llm, retrieval)
 
@@ -574,7 +610,7 @@ def test_llm_error_after_retry() -> None:
 
 @test
 def test_attachment_limits() -> None:
-    llm = FakeLLM([plan_json(depth="detail")], ["Подробный ответ."])
+    llm = FakeLLM([plan_json(depth="detail")], [answer_json("Подробный ответ.")])
     retrieval = FakeRetrieval(
         lambda query, depth, process_id: make_result(
             depth=depth,
@@ -607,6 +643,162 @@ def test_attachment_limits() -> None:
     assert len(images) == 3, len(images)
     assert len(files) == 2, len(files)
     assert retrieval.calls[0]["depth"] == "detail"
+
+
+# ---------- 15. сброс темы на общем вопросе вне темы ----------
+
+
+@test
+def test_reset_topic_on_general_question() -> None:
+    llm = FakeLLM(
+        [
+            plan_json(
+                needs_rag=False,
+                needs_clarification=False,
+                clarification_question=None,
+                reset_topic=True,
+                current_topic={"title": "Производство без заказа", "process_id": 4},
+                process_id=4,
+                queries=[],
+            )
+        ],
+        answers=[],
+        texts=["Я помогаю только с вопросами по 1С:ERP."],
+    )
+    retrieval = FakeRetrieval(lambda query, depth, process_id: make_result())
+    agent = make_agent(llm, retrieval)
+    state = {"current_topic": {"title": "Производство без заказа", "process_id": 4}}
+
+    result = run(agent, "Что такое ERP?", state=state)
+
+    assert result.status == "success"
+    assert result.state.current_topic is None, "reset_topic сбрасывает тему даже при заполненном current_topic"
+    assert retrieval.calls == []
+
+
+# ---------- 16. новая тема без процесса не наследует старый process_id ----------
+
+
+@test
+def test_new_topic_does_not_inherit_old_process() -> None:
+    llm = FakeLLM(
+        [
+            plan_json(
+                current_topic={"title": "Анализ остатков", "process_id": None},
+                process_id=None,
+                depth="overview",
+                queries=["анализ остатков и доступности товаров"],
+            )
+        ],
+        [answer_json("Остатки смотрят в отчёте «Остатки и доступность товаров».")],
+    )
+    retrieval = FakeRetrieval(
+        lambda query, depth, process_id: make_result(
+            depth=depth, process_id=process_id, processes=[sample_process(10)], source_files=sample_files()
+        )
+    )
+    agent = make_agent(llm, retrieval)
+    state = {"current_topic": {"title": "Производство без заказа", "process_id": 4}}
+
+    result = run(agent, "Где посмотреть остатки?", state=state)
+
+    assert result.status == "success"
+    assert retrieval.calls[0]["process_id"] is None, "новая тема без процесса → глобальный поиск"
+    assert result.state.current_topic.title == "Анализ остатков"
+    assert result.state.current_topic.process_id is None
+
+
+# ---------- 17. в рамках процесса ничего не нашлось → глобальный поиск ----------
+
+
+@test
+def test_scoped_search_empty_falls_back_to_global() -> None:
+    llm = FakeLLM([plan_json()], [answer_json("Остатки смотрят в отчёте «Остатки и доступность товаров».")])
+
+    def factory(query, depth, process_id):
+        if process_id == 4:
+            return make_result(status="not_found", depth=depth, process_id=process_id)
+        return make_result(
+            depth=depth,
+            process_id=None,
+            processes=[sample_process(10, "Анализ остатков и доступности товаров")],
+            source_files=sample_files(),
+        )
+
+    retrieval = FakeRetrieval(factory)
+    agent = make_agent(llm, retrieval)
+    state = {"current_topic": {"title": "Производство без заказа", "process_id": 4}}
+
+    result = run(agent, "Где посмотреть остатки?", state=state)
+
+    assert result.status == "success"
+    assert [c["process_id"] for c in retrieval.calls] == [4, None]
+    assert result.state.current_topic.title == "Анализ остатков и доступности товаров"
+    assert result.state.current_topic.process_id == 10
+    assert any(a.type == "file" for a in result.attachments)
+
+
+# ---------- 18. LLM №2 не нашла ответ в найденных материалах ----------
+
+
+@test
+def test_answer_not_found_by_llm() -> None:
+    llm = FakeLLM(
+        [plan_json()],
+        [answer_json("В документации нет информации о настройке прав доступа.", found=False)],
+    )
+    retrieval = FakeRetrieval(
+        lambda query, depth, process_id: make_result(
+            depth=depth, process_id=process_id, processes=[sample_process()], source_files=sample_files()
+        )
+    )
+    agent = make_agent(llm, retrieval)
+
+    result = run(agent, "Как настроить права доступа пользователей?")
+
+    assert result.status == "not_found"
+    assert result.message == "В документации нет информации о настройке прав доступа."
+    assert result.attachments == [], "при found=false вложения не отдаются"
+
+
+# ---------- 19. пути вложений абсолютные ----------
+
+
+@test
+def test_attachment_paths_are_absolute() -> None:
+    llm = FakeLLM([plan_json(depth="detail")], [answer_json("Ответ по шагам.")])
+    retrieval = FakeRetrieval(
+        lambda query, depth, process_id: make_result(
+            depth=depth,
+            process_id=process_id,
+            processes=[sample_process()],
+            steps=[
+                RetrievedStep(
+                    id=1,
+                    process_id=4,
+                    order_number=1,
+                    title="Шаг 1",
+                    short_description="кратко",
+                    content=None,
+                    previous_step_id=None,
+                    next_step_id=None,
+                    similarity=0.9,
+                )
+            ],
+            images=sample_images(count=1),
+            source_files=sample_files(count=1),
+        )
+    )
+    agent = make_agent(llm, retrieval)
+
+    result = run(agent, "Опиши детально, какие поля заполнить")
+
+    image = next(a for a in result.attachments if a.type == "image")
+    file = next(a for a in result.attachments if a.type == "file")
+    assert Path(image.path).is_absolute()
+    assert Path(image.path) == (RAG_PROJECT_ROOT / "images/img1.png").resolve()
+    assert Path(file.path).is_absolute()
+    assert file.path == docs_abs_path("ERP/Производство без заказа 1.docx")
 
 
 # ---------- запуск ----------

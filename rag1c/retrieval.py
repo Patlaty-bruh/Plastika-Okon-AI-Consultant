@@ -217,6 +217,9 @@ def _scope_suffix(process_id: int | None) -> str:
 
 # Понижающий коэффициент для ключевых совпадений «по любому слову» (запасной режим OR).
 PARTIAL_MATCH_FACTOR = 0.6
+# Значение ts_rank_cd, которое считается «сильной» ключевой находкой (даёт полный балл lexical_weight):
+# ключевой балл нормируется в абсолютном масштабе, а не относительно лучшего совпадения запроса.
+LEXICAL_REFERENCE_RANK = 0.4
 
 
 def _merge_hybrid(
@@ -229,10 +232,11 @@ def _merge_hybrid(
 ) -> list[dict]:
     """Объединить векторную и ключевую выдачи в один ранжированный список без дублей.
 
-    Итоговая релевантность (`similarity`) — максимум из косинусной близости и нормированного
-    ключевого ранга: лучший ключевой результат получает балл `lexical_weight`, остальные —
-    пропорционально своему `ts_rank_cd`. В выдачу попадают векторные результаты не ниже
-    `threshold` и все ключевые совпадения (даже если векторный поиск их не нашёл).
+    Итоговая релевантность (`similarity`) — максимум из косинусной близости и ключевого балла
+    `lexical_weight * min(1, ts_rank_cd / LEXICAL_REFERENCE_RANK)`. Ключевой балл считается
+    в абсолютном масштабе: слабое совпадение по случайному слову не становится лидером выдачи
+    только потому, что оказалось лучшим среди прочих. В выдачу попадают элементы с итоговой
+    релевантностью не ниже `threshold`.
 
     Ключевые совпадения «по любому слову» (`match="any"`, запасной режим, когда совпадений по
     всем словам нет) — не самостоятельный сигнал: они получают понижающий коэффициент
@@ -242,25 +246,26 @@ def _merge_hybrid(
     """
     dense_by_id = {h["id"]: h for h in dense_hits}
     lexical_by_id = {h["id"]: h for h in lexical_hits}
-    max_rank = max((float(h["rank"]) for h in lexical_hits), default=0.0)
 
     merged: dict[int, dict] = {}
     for item_id in dense_by_id.keys() | lexical_by_id.keys():
         dense_similarity = float(dense_by_id[item_id]["similarity"]) if item_id in dense_by_id else 0.0
         lexical_row = lexical_by_id.get(item_id)
-        if lexical_row is None and dense_similarity < threshold:
-            continue
         lexical_similarity = 0.0
-        if lexical_row is not None and max_rank > 0:
-            lexical_similarity = lexical_weight * float(lexical_row["rank"]) / max_rank
+        if lexical_row is not None:
+            rank = float(lexical_row["rank"])
+            lexical_similarity = lexical_weight * min(1.0, rank / LEXICAL_REFERENCE_RANK)
             if lexical_row.get("match") == "any":
+                if dense_similarity < threshold:
+                    continue
                 lexical_similarity *= PARTIAL_MATCH_FACTOR
-        if lexical_row is not None and lexical_row.get("match") == "any" and dense_similarity < threshold:
+        similarity = max(dense_similarity, lexical_similarity)
+        if similarity < threshold:
             continue
         row = dict(dense_by_id.get(item_id) or lexical_row)
         row.pop("rank", None)
         row.pop("match", None)
-        row["similarity"] = max(dense_similarity, lexical_similarity)
+        row["similarity"] = similarity
         merged[item_id] = row
 
     hits = sorted(merged.values(), key=lambda h: (-float(h["similarity"]), h["id"]))

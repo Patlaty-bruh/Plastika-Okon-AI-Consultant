@@ -17,7 +17,7 @@ from agent.executor import (
 )
 from agent.llm import DeepSeekLLM
 from agent.response_generator import generate_answer, generate_smalltalk_answer
-from agent.schemas import AgentResult, AgentState, Message
+from agent.schemas import AgentResult, AgentState, CurrentTopic, Message
 from agent.state import apply_plan_to_state, normalize_history, normalize_state
 from rag1c.config import Settings
 from rag1c.retrieval import retrieve
@@ -37,8 +37,10 @@ class DocAgent:
       1. LLM №1 (`analyzer`) — анализ сообщения и план поиска `SearchPlan`.
       2. Если нужен уточняющий вопрос — вернуть `clarification` (без поиска и LLM №2).
       3. Если поиск не нужен — LLM №2 отвечает без документации (`success`).
-      4. Иначе `executor` ищет материалы по плану; ничего не нашлось — `not_found`.
-      5. LLM №2 (`response_generator`) пишет ответ по найденным материалам (`success`).
+      4. Иначе `executor` ищет материалы по плану; если в рамках процесса ничего не нашлось —
+         поиск повторяется по всей документации; ничего не нашлось — `not_found`.
+      5. LLM №2 (`response_generator`) пишет ответ по найденным материалам; если она ответила
+         `found=false` — `not_found` без вложений, иначе `success`.
     """
 
     def __init__(
@@ -110,25 +112,43 @@ class DocAgent:
             answer = await generate_smalltalk_answer(text, messages, llm=self._llm)
             return AgentResult(status="success", message=answer, state=new_state)
 
-        # Шаг 4: поиск по документации.
+        # Шаг 4: поиск по документации. Если в рамках выбранного процесса ничего не нашлось,
+        # повторяем поиск по всей документации: тема могла быть определена неверно.
         execution = await execute_plan(plan, settings=self._settings, retrieval=self._retrieval)
+        fallback_topic: CurrentTopic | None = None
+        if execution.status != "success" and plan.process_id is not None:
+            log.info(
+                "В рамках process_id=%s ничего не найдено — ищу по всей документации",
+                plan.process_id,
+            )
+            global_plan = plan.model_copy(update={"process_id": None})
+            execution = await execute_plan(global_plan, settings=self._settings, retrieval=self._retrieval)
+            if execution.status == "success" and execution.processes:
+                top = max(execution.processes, key=lambda p: p.similarity)
+                fallback_topic = CurrentTopic(title=top.title, process_id=top.id)
         if execution.status != "success":
             return AgentResult(
                 status="not_found",
-                message=compose_not_found_message(execution),
+                message=compose_not_found_message(),
                 state=new_state,
             )
 
         # Шаг 5: ответ по найденным материалам (LLM №2) и вложения.
         answer = await generate_answer(text, messages, plan, execution, llm=self._llm)
+        if not answer.found:
+            return AgentResult(status="not_found", message=answer.text, state=new_state)
+        if fallback_topic is not None:
+            log.info("Тема уточнена по результатам общего поиска: %s", fallback_topic.title)
+            new_state = AgentState(current_topic=fallback_topic)
         attachments = build_attachments(
             execution,
             max_images=self._agent_settings.max_images_in_answer,
             max_source_files=self._agent_settings.max_source_files_in_answer,
+            settings=self._settings,
         )
         return AgentResult(
             status="success",
-            message=answer,
+            message=answer.text,
             attachments=attachments,
             state=new_state,
         )

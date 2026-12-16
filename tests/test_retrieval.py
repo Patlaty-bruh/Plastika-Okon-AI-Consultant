@@ -368,8 +368,11 @@ def test_hybrid_can_be_disabled(settings: Settings) -> None:
     hybrid = retrieve("07000.Белый_Створка", "detail", limit=3, settings=settings)
     dense = retrieve("07000.Белый_Створка", "detail", limit=3, settings=vectors_only)
     assert hybrid.status == "success" and dense.status == "success", dense.message
-    assert hybrid.chunks[0].similarity == settings.search_lexical_weight, hybrid.chunks[0].similarity
-    assert dense.chunks[0].similarity < settings.search_lexical_weight, dense.chunks[0].similarity
+    assert hybrid.chunks[0].similarity >= dense.chunks[0].similarity, (
+        hybrid.chunks[0].similarity,
+        dense.chunks[0].similarity,
+    )
+    assert any("07000" in c.content for c in hybrid.chunks), "ключевое совпадение потеряно в гибриде"
 
 
 @test
@@ -394,13 +397,13 @@ def test_merge_hybrid_merges_and_ranks(settings: Settings) -> None:
     ]
     lexical = [
         {"id": 4, "title": "D", "rank": 0.8, "match": "all"},
-        {"id": 3, "title": "C", "rank": 0.4, "match": "all"},
+        {"id": 3, "title": "C", "rank": 0.2, "match": "all"},
     ]
     hits = _merge_hybrid(dense, lexical, threshold=0.45, lexical_weight=0.85, limit=10)
     assert [h["id"] for h in hits] == [4, 1, 3], [h["id"] for h in hits]
     by_id = {h["id"]: h for h in hits}
     assert by_id[4]["similarity"] == 0.85, by_id[4]
-    assert by_id[3]["similarity"] == 0.50, by_id[3]  # вектор (0.50) выше ключевого ранга (0.425)
+    assert by_id[3]["similarity"] == 0.50, by_id[3]  # вектор (0.50) выше ключевого балла (0.85 * 0.2/0.4 = 0.425)
     assert by_id[1]["similarity"] == 0.60, by_id[1]
     assert all("rank" not in h and "match" not in h for h in hits), hits
     assert len(hits) == len({h["id"] for h in hits}), "дубликаты не объединены"
@@ -424,6 +427,19 @@ def test_merge_hybrid_when_no_lexical(settings: Settings) -> None:
     hits = _merge_hybrid(dense, [], threshold=0.45, lexical_weight=0.85, limit=5)
     assert [h["id"] for h in hits] == [1], hits
     assert _merge_hybrid([], [], threshold=0.45, lexical_weight=0.85, limit=5) == []
+
+
+@test
+def test_merge_hybrid_weak_lexical_not_admitted(settings: Settings) -> None:
+    # слабое ключевое совпадение (низкий ts_rank_cd) не становится находкой само по себе
+    weak = [{"id": 7, "title": "X", "rank": 0.02, "match": "all"}]
+    assert _merge_hybrid([], weak, threshold=0.45, lexical_weight=0.85, limit=5) == []
+    # и не обгоняет сильную векторную находку
+    hits = _merge_hybrid(
+        [{"id": 1, "similarity": 0.80}], weak, threshold=0.45, lexical_weight=0.85, limit=5
+    )
+    assert [h["id"] for h in hits] == [1], hits
+    assert hits[0]["similarity"] == 0.80, hits[0]
 
 
 # ---------- запуск ----------

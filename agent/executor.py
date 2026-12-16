@@ -10,10 +10,11 @@ import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from agent.schemas import Attachment, SearchPlan
-from rag1c.config import Settings
+from rag1c.config import PROJECT_ROOT, Settings
 from rag1c.retrieval import (
     RetrievalResult,
     RetrievedChunk,
@@ -210,14 +211,20 @@ def build_attachments(
     *,
     max_images: int,
     max_source_files: int,
+    settings: Settings | None = None,
 ) -> list[Attachment]:
-    """Вложения для backend'а: пути берутся непосредственно из результатов retrieval."""
+    """Вложения для backend'а: абсолютные пути к картинкам и исходным документам.
+
+    В БД пути хранятся относительными: иллюстрации — от корня проекта,
+    исходные документы — от каталога документации (`settings.docs_dir`).
+    """
+    settings = settings or Settings()
     attachments: list[Attachment] = []
     for image in execution.images[: max(0, max_images)]:
         attachments.append(
             Attachment(
                 type="image",
-                path=image.image_path,
+                path=str(_absolute_path(image.image_path, PROJECT_ROOT)),
                 description=image.caption or image.description,
             )
         )
@@ -225,17 +232,21 @@ def build_attachments(
         attachments.append(
             Attachment(
                 type="file",
-                path=source.source_file_path,
+                path=str(_absolute_path(source.source_file_path, Path(settings.docs_dir))),
                 description=source.source_file_name,
             )
         )
     return attachments
 
 
-def compose_not_found_message(execution: ExecutionResult) -> str:
-    """Понятное сообщение, когда поиск ничего не нашёл."""
-    details = " ".join(dict.fromkeys(m.strip() for m in execution.messages if m and m.strip()))
-    prefix = "К сожалению, в документации не удалось найти подходящую информацию."
-    if details:
-        return f"{prefix} {details}"
-    return f"{prefix} Уточните формулировку или название операции в 1С."
+def _absolute_path(path_value: str, base: Path) -> Path:
+    path = Path(path_value)
+    return path if path.is_absolute() else (base / path).resolve()
+
+
+def compose_not_found_message() -> str:
+    """Понятное сообщение, когда поиск по документации ничего не нашёл."""
+    return (
+        "К сожалению, в документации не удалось найти информацию по вашему вопросу. "
+        "Уточните формулировку или название операции в 1С."
+    )

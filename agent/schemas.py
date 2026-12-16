@@ -54,6 +54,7 @@ class SearchPlan(BaseModel):
     needs_rag: bool = False
     needs_clarification: bool = False
     clarification_question: str | None = None
+    reset_topic: bool = False
     current_topic: CurrentTopic | None = None
     depth: Depth = "step"
     process_id: int | None = None
@@ -61,6 +62,9 @@ class SearchPlan(BaseModel):
 
     @model_validator(mode="after")
     def _normalize(self) -> "SearchPlan":
+        if self.reset_topic:
+            self.current_topic = None
+            self.process_id = None
         if self.process_id is not None:
             if isinstance(self.process_id, bool) or self.process_id <= 0:
                 raise ValueError("process_id должен быть положительным целым числом или null")

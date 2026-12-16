@@ -48,10 +48,13 @@ def apply_plan_to_state(previous: AgentState, plan: SearchPlan) -> AgentState:
     """Обновить состояние по результату анализа сообщения.
 
     Правила:
+      * план сбросил тему (общий вопрос вне темы) — состояние очищается;
       * LLM не вернула тему — старая тема (и её `process_id`) сохраняется;
       * LLM вернула ту же тему без `process_id` — сохраняется старый `process_id`;
       * LLM вернула новую тему — состояние переключается на неё (с её `process_id`, если он есть).
     """
+    if plan.reset_topic:
+        return AgentState()
     planned = plan.current_topic
     if planned is None:
         return previous.model_copy(deep=True)
