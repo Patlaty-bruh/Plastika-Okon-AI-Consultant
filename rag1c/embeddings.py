@@ -72,12 +72,24 @@ class Embedder:
         return np.asarray(vecs, dtype=np.float32)
 
     def embed_query(self, text: str) -> np.ndarray:
-        vec = self.model.encode(
-            [self._settings.query_instruction + text],
+        return self.embed_queries([text])[0]
+
+    def embed_queries(self, texts: list[str]) -> np.ndarray:
+        """Векторы нескольких запросов одним вызовом модели (батч вместо N вызовов)."""
+        if not texts:
+            return np.zeros((0, self.dimension), dtype=np.float32)
+        prefixed = [self._settings.query_instruction + text for text in texts]
+        vecs = self.model.encode(
+            prefixed,
             normalize_embeddings=True,
             show_progress_bar=False,
         )
-        return np.asarray(vec[0], dtype=np.float32)
+        return np.asarray(vecs, dtype=np.float32)
+
+    def warmup(self) -> None:
+        """Загрузить модель в память и прогнать короткий запрос (прогрев при старте)."""
+        log.info("Прогрев модели эмбеддингов %s", self.model_name)
+        self.embed_queries(["прогрев модели"])
 
 
 _EMBEDDER: Embedder | None = None
@@ -97,3 +109,10 @@ def get_embedder(settings: Settings) -> Embedder:
         _EMBEDDER = Embedder(settings)
         _EMBEDDER_KEY = key
     return _EMBEDDER
+
+
+def warmup_embeddings(settings: Settings | None = None) -> Embedder:
+    """Прогреть модель эмбеддингов при старте приложения (чтобы первый запрос не ждал загрузку)."""
+    embedder = get_embedder(settings or Settings())
+    embedder.warmup()
+    return embedder

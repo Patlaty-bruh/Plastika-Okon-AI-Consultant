@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -178,6 +179,27 @@ def _embed_query(embedder: Embedder, query: str, dimension: int) -> np.ndarray:
         log.exception("Не удалось получить embedding запроса")
         raise EmbeddingError(f"Не удалось получить embedding запроса: {exc}") from exc
     return _validate_query_vector(raw, dimension)
+
+
+def _embed_queries(embedder: Embedder, queries: list[str], dimension: int) -> list[np.ndarray]:
+    """Векторы нескольких запросов одним батчем модели (если поддержиса батч)."""
+    if not queries:
+        return []
+    try:
+        if hasattr(embedder, "embed_queries"):
+            raw_vectors = list(embedder.embed_queries(queries))
+        else:
+            raw_vectors = [embedder.embed_query(query) for query in queries]
+    except Exception as exc:  # noqa: BLE001 — любая ошибка модели = EmbeddingError
+        log.exception("Не удалось получить embedding запросов")
+        raise EmbeddingError(f"Не удалось получить embedding запросов: {exc}") from exc
+    if len(raw_vectors) != len(queries):
+        message = (
+            f"Модель вернула {len(raw_vectors)} векторов на {len(queries)} запросов"
+        )
+        log.error(message)
+        raise EmbeddingError(message)
+    return [_validate_query_vector(vector, dimension) for vector in raw_vectors]
 
 
 # ---------- обращения к БД ----------
@@ -528,6 +550,48 @@ def _run_search(
     )
 
 
+def _resolve_params(
+    depth: str,
+    limit: int | None,
+    min_similarity: float | None,
+    process_id: int | None,
+    settings: Settings | None,
+) -> tuple[Settings, int, float]:
+    """Проверить аргументы поиска и подставить значения по умолчанию."""
+    if depth not in DEPTHS:
+        raise ValueError(f"Неизвестная глубина поиска: {depth!r}. Допустимо: {', '.join(DEPTHS)}")
+    if process_id is not None and (
+        isinstance(process_id, bool) or not isinstance(process_id, int) or process_id <= 0
+    ):
+        raise ValueError(
+            f"process_id должен быть положительным целым числом или None: {process_id!r}"
+        )
+    settings = settings or Settings()
+    limit = DEFAULT_LIMITS[depth] if limit is None else limit
+    if limit <= 0:
+        raise ValueError("limit должен быть положительным числом")
+    threshold = settings.search_min_similarity if min_similarity is None else min_similarity
+    return settings, limit, threshold
+
+
+def _empty_query_result(depth: str, query: str, process_id: int | None) -> RetrievalResult:
+    return _not_found(
+        depth,
+        query,
+        "Пустой запрос: нечего искать. Уточните вопрос. "
+        f"Для разработчика: глубина {depth}, область: {_scope_description(process_id)}.",
+        process_id,
+    )
+
+
+def _log_search(depth: str, process_id: int | None, text: str, result: RetrievalResult) -> None:
+    log.info(
+        "Поиск (%s, process_id=%s) по запросу %r: status=%s, процессов=%d, чанков=%d, шагов=%d, изображений=%d",
+        depth, process_id, text, result.status, len(result.processes), len(result.chunks),
+        len(result.steps), len(result.images),
+    )
+
+
 def retrieve(
     query: str,
     depth: str = "step",
@@ -538,6 +602,7 @@ def retrieve(
     settings: Settings | None = None,
     embedder: Embedder | None = None,
     store: KnowledgeStore | None = None,
+    vector: np.ndarray | None = None,
 ) -> RetrievalResult:
     """Найти релевантные документации фрагменты по текстовому запросу.
 
@@ -549,29 +614,19 @@ def retrieve(
     :param settings: настройки; по умолчанию читаются из `.env`.
     :param embedder: готовый `Embedder` (иначе берётся общий из `get_embedder`).
     :param store: готовое подключение `KnowledgeStore` (иначе открывается и закрывается здесь).
+    :param vector: готовый embedding запроса (тогда модель не вызывается).
     """
-    if depth not in DEPTHS:
-        raise ValueError(f"Неизвестная глубина поиска: {depth!r}. Допустимо: {', '.join(DEPTHS)}")
-    if process_id is not None and (isinstance(process_id, bool) or not isinstance(process_id, int) or process_id <= 0):
-        raise ValueError(f"process_id должен быть положительным целым числом или None: {process_id!r}")
-    settings = settings or Settings()
-    limit = DEFAULT_LIMITS[depth] if limit is None else limit
-    if limit <= 0:
-        raise ValueError("limit должен быть положительным числом")
-    threshold = settings.search_min_similarity if min_similarity is None else min_similarity
+    settings, limit, threshold = _resolve_params(depth, limit, min_similarity, process_id, settings)
 
     text = (query or "").strip()
     if not text:
-        return _not_found(
-            depth,
-            query or "",
-            "Пустой запрос: нечего искать. Уточните вопрос. "
-            f"Для разработчика: глубина {depth}, область: {_scope_description(process_id)}.",
-            process_id,
-        )
+        return _empty_query_result(depth, query or "", process_id)
 
-    embedder = embedder or get_embedder(settings)
-    vector = _embed_query(embedder, text, settings.embedding_dim)
+    if vector is None:
+        embedder = embedder or get_embedder(settings)
+        vector = _embed_query(embedder, text, settings.embedding_dim)
+    else:
+        vector = _validate_query_vector(vector, settings.embedding_dim)
 
     if store is None:
         # обычный `with` гарантирует закрытие соединения при любой ошибке внутри поиска
@@ -581,9 +636,50 @@ def retrieve(
             )
     else:
         result = _run_search(store, depth, vector, text, limit, threshold, process_id, settings)
-    log.info(
-        "Поиск (%s, process_id=%s) по запросу %r: status=%s, процессов=%d, чанков=%d, шагов=%d, изображений=%d",
-        depth, process_id, text, result.status, len(result.processes), len(result.chunks),
-        len(result.steps), len(result.images),
-    )
+    _log_search(depth, process_id, text, result)
     return result
+
+
+def retrieve_many(
+    queries: Sequence[str],
+    depth: str = "step",
+    *,
+    limit: int | None = None,
+    min_similarity: float | None = None,
+    process_id: int | None = None,
+    settings: Settings | None = None,
+    embedder: Embedder | None = None,
+    store: KnowledgeStore | None = None,
+) -> list[RetrievalResult]:
+    """Несколько поисковых запросов за один проход: один батч эмбеддингов и одно соединение.
+
+    Возвращает список результатов в том же порядке, что и `queries`.
+    """
+    settings, limit, threshold = _resolve_params(depth, limit, min_similarity, process_id, settings)
+    texts = [(query or "").strip() for query in queries]
+    non_empty = [text for text in texts if text]
+    if non_empty:
+        embedder = embedder or get_embedder(settings)
+        vectors = _embed_queries(embedder, non_empty, settings.embedding_dim)
+        vector_iter = iter(vectors)
+        text_vectors: list[np.ndarray | None] = [next(vector_iter) if text else None for text in texts]
+    else:
+        text_vectors = [None] * len(texts)
+
+    def search_all(active_store: KnowledgeStore) -> list[RetrievalResult]:
+        results: list[RetrievalResult] = []
+        for text, vector in zip(texts, text_vectors):
+            if not text or vector is None:
+                results.append(_empty_query_result(depth, text, process_id))
+                continue
+            result = _run_search(
+                active_store, depth, vector, text, limit, threshold, process_id, settings
+            )
+            _log_search(depth, process_id, text, result)
+            results.append(result)
+        return results
+
+    if store is None:
+        with _open_store(settings) as own_store:
+            return search_all(own_store)
+    return search_all(store)

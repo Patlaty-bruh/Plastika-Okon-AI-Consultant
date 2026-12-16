@@ -26,8 +26,11 @@ class AgentSettings(BaseSettings):
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_model: str = "deepseek-chat"
     llm_temperature: float = 0.0
-    llm_timeout_seconds: float = 60.0
-    llm_max_retries: int = 2
+    # Таймаут одного HTTP-запроса к LLM и число повторов при ошибке
+    llm_timeout_seconds: float = 30.0
+    llm_max_retries: int = 1
+    # Общий лимит времени на обработку одного сообщения (сек)
+    agent_timeout_seconds: float = 60.0
 
     # сколько последних сообщений истории учитывать
     history_limit: int = 20

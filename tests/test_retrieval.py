@@ -25,6 +25,7 @@ from rag1c.retrieval import (  # noqa: E402
     RetrievalStorageError,
     _merge_hybrid,
     retrieve,
+    retrieve_many,
 )
 from rag1c.store import KnowledgeStore  # noqa: E402
 
@@ -497,6 +498,86 @@ def test_merge_hybrid_weak_lexical_not_admitted(settings: Settings) -> None:
     )
     assert [h["id"] for h in hits] == [1], hits
     assert hits[0]["similarity"] == 0.80, hits[0]
+
+
+# ---------- 11. батч запросов (retrieve_many) ----------
+
+
+class _BatchEmbedder:
+    def __init__(self) -> None:
+        self.batch_calls: list[list[str]] = []
+        self.single_calls: list[str] = []
+
+    def _vec(self) -> np.ndarray:
+        return np.ones(1024, dtype=np.float32) / np.sqrt(1024)
+
+    def embed_query(self, text: str) -> np.ndarray:
+        self.single_calls.append(text)
+        return self._vec()
+
+    def embed_queries(self, texts: list[str]) -> np.ndarray:
+        self.batch_calls.append(list(texts))
+        return np.stack([self._vec() for _ in texts])
+
+
+class _CountingEmptyStore:
+    """Store без данных: считает, сколько раз к нему обращались."""
+
+    def __init__(self) -> None:
+        self.search_calls = 0
+
+    def search_chunks(self, *args, **kwargs):
+        self.search_calls += 1
+        return []
+
+    def search_chunks_lexical(self, *args, **kwargs):
+        self.search_calls += 1
+        return []
+
+
+@test
+def test_retrieve_many_embeds_in_one_batch_and_reuses_store(settings: Settings) -> None:
+    embedder = _BatchEmbedder()
+    store = _CountingEmptyStore()
+    results = retrieve_many(
+        ["запрос первый", "запрос второй", "запрос третий"],
+        "step",
+        settings=settings,
+        embedder=embedder,
+        store=store,
+    )
+    assert len(results) == 3
+    assert all(res.status == "not_found" for res in results), [r.status for r in results]
+    assert embedder.batch_calls == [["запрос первый", "запрос второй", "запрос третий"]], embedder.batch_calls
+    assert embedder.single_calls == [], "поодиночке эмбеддинги считаться не должны"
+    # на каждый запрос — по два обращения к store (векторный + ключевой поиск), одно соединение
+    assert store.search_calls == 6, store.search_calls
+
+
+@test
+def test_retrieve_many_skips_empty_queries(settings: Settings) -> None:
+    embedder = _BatchEmbedder()
+    store = _CountingEmptyStore()
+    results = retrieve_many(
+        ["запрос", "   "], "step", settings=settings, embedder=embedder, store=store
+    )
+    assert results[0].status == "not_found" and "Пустой запрос" in results[1].message
+    assert embedder.batch_calls == [["запрос"]], embedder.batch_calls
+    assert store.search_calls == 2, store.search_calls
+
+
+@test
+def test_retrieve_with_ready_vector_does_not_call_embedder(settings: Settings) -> None:
+    vector = np.ones(1024, dtype=np.float32) / np.sqrt(1024)
+    result = retrieve(
+        "запрос",
+        "step",
+        settings=settings,
+        embedder=_BrokenEmbedder(),
+        store=_CountingEmptyStore(),
+        vector=vector,
+    )
+    assert result.status == "not_found", result.status
 
 
 # ---------- запуск ----------

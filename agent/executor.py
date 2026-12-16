@@ -23,6 +23,7 @@ from rag1c.retrieval import (
     RetrievedStep,
     SourceFile,
     retrieve,
+    retrieve_many,
 )
 
 log = logging.getLogger(__name__)
@@ -59,8 +60,9 @@ async def execute_plan(
 ) -> ExecutionResult:
     """Выполнить каждый запрос плана через retrieval и объединить результаты.
 
-    Запросы выполняются по очереди (в отдельном потоке, чтобы не блокировать event loop):
-    существующий retrieval синхронный и использует одну общую embedding-модель.
+    Поиск идёт в отдельном потоке, чтобы не блокировать event loop. Когда используется
+    штатный `retrieve`, все запросы плана выполняются одной пачкой (`retrieve_many`): один батч
+    эмбеддингов и одно соединение с БД. Если `retrieval` подменён (тесты) — запросы идут по очереди.
     Технические ошибки поиска (RetrievalError) не перехватываются и пробрасываются выше.
     """
     result = ExecutionResult(depth=plan.depth, process_id=plan.process_id, queries=list(plan.queries))
@@ -68,15 +70,7 @@ async def execute_plan(
         result.messages.append("Поисковые запросы не заданы — искать нечего.")
         return result
 
-    for query in plan.queries:
-        partial = await asyncio.to_thread(
-            retrieval,
-            query,
-            plan.depth,
-            limit=limit,
-            process_id=plan.process_id,
-            settings=settings,
-        )
+    for query, partial in await _run_queries(plan, settings=settings, retrieval=retrieval, limit=limit):
         log.info(
             "Executor: запрос %r (depth=%s, process_id=%s) -> %s",
             query, plan.depth, plan.process_id, partial.status,
@@ -88,6 +82,44 @@ async def execute_plan(
     if result.status == "not_found" and not result.messages:
         result.messages.append("По вашему запросу в документации ничего не найдено.")
     return result
+
+
+async def _run_queries(
+    plan: SearchPlan,
+    *,
+    settings: Settings,
+    retrieval: RetrievalCall,
+    limit: int | None,
+) -> list[tuple[str, RetrievalResult]]:
+    """Выполнить поиск по всем запросам плана.
+
+    Штатный путь (`retrieval` — сама `retrieve`): один батч эмбеддингов и одно соединение
+    с БД на все запросы (`retrieve_many`). Если подменён `retrieval` (тесты), зовём его
+    по одному запросу — так работают заглушки.
+    """
+    if retrieval is retrieve:
+        partials = await asyncio.to_thread(
+            retrieve_many,
+            plan.queries,
+            plan.depth,
+            limit=limit,
+            process_id=plan.process_id,
+            settings=settings,
+        )
+        return list(zip(plan.queries, partials))
+
+    results: list[tuple[str, RetrievalResult]] = []
+    for query in plan.queries:
+        partial = await asyncio.to_thread(
+            retrieval,
+            query,
+            plan.depth,
+            limit=limit,
+            process_id=plan.process_id,
+            settings=settings,
+        )
+        results.append((query, partial))
+    return results
 
 
 def _merge_result(target: ExecutionResult, partial: RetrievalResult) -> None:
@@ -187,9 +219,13 @@ def format_retrieved_materials(execution: ExecutionResult) -> str:
             lines.append(f"- Процесс «{process_title}», шаг {step.order_number}. «{step.title}»: {body}")
         sections.append("\n".join(lines))
 
-    if execution.chunks:
+    # Чанки — это размеченные куски текста шагов: если полный текст шага уже в промпте,
+    # его чанки не добавляем (иначе один и тот же текст уходит в LLM дважды).
+    steps_with_content = {step.id for step in execution.steps if step.content}
+    chunks = [chunk for chunk in execution.chunks if chunk.step_id not in steps_with_content]
+    if chunks:
         lines = ["Фрагменты документации:"]
-        lines.extend(f"- {chunk.content}" for chunk in execution.chunks)
+        lines.extend(f"- {chunk.content}" for chunk in chunks)
         sections.append("\n".join(lines))
 
     image_captions = [image.caption or image.description for image in execution.images]

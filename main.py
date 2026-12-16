@@ -7,6 +7,7 @@
   search-process "запрос"  — поиск процессов по эмбеддингам
   search-chunk "запрос"    — поиск чанков (с ID шага и процесса)
   stats                    — сводные счётчики БД
+  warmup                   — прогреть модель эмбеддингов (загрузка в память при старте)
 """
 
 from __future__ import annotations
@@ -15,12 +16,13 @@ import argparse
 import json
 import logging
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from rag1c.config import Settings  # noqa: E402
-from rag1c.embeddings import get_embedder  # noqa: E402
+from rag1c.embeddings import get_embedder, warmup_embeddings  # noqa: E402
 from rag1c.pipeline import index_documents  # noqa: E402
 from rag1c.retrieval import DEPTHS, retrieve  # noqa: E402
 from rag1c.store import KnowledgeStore  # noqa: E402
@@ -145,6 +147,13 @@ def cmd_stats(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def cmd_warmup(args: argparse.Namespace, settings: Settings) -> int:
+    started = time.monotonic()
+    warmup_embeddings(settings)
+    print(f"Модель эмбеддингов загружена и прогрета за {time.monotonic() - started:.1f} с")
+    return 0
+
+
 def cmd_retrieve(args: argparse.Namespace, settings: Settings) -> int:
     result = retrieve(
         args.query,
@@ -200,6 +209,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("stats", help="Сводные счётчики БД")
     p.set_defaults(func=cmd_stats)
+
+    p = sub.add_parser("warmup", help="Прогреть модель эмбеддингов")
+    p.set_defaults(func=cmd_warmup)
     return parser
 
 

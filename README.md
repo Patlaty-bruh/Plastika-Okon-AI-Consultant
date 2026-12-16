@@ -124,7 +124,8 @@ result.state       # {"current_topic": {"title": ..., "process_id": ...}} — в
 Агент не хранит историю и сессии: `history` (последние `AGENT_HISTORY_LIMIT=20` сообщений) и `state`
 передаёт backend, он же сохраняет их у себя. Обработка сообщения: LLM №1 (`analyzer`) → `SearchPlan`
 (нужен ли поиск, нужно ли уточнение, сброс темы `reset_topic`, тема, глубина `overview|step|detail`,
-`process_id`, до 3 запросов) → обычный Python (`executor` вызывает `retrieve`, объединяет
+`process_id`, до 3 запросов) → обычный Python (`executor` вызывает `retrieve_many` — один батч
+эмбеддингов и одно соединение с БД на все запросы плана, объединяет
 результаты) → LLM №2 (`response_generator`) отвечает JSON `{found, answer}` строго по найденным
 материалам. Уточнение и вопрос без RAG — без поиска.
 
@@ -150,6 +151,23 @@ result.state       # {"current_topic": {"title": ..., "process_id": ...}} — в
 Ничего не найдено (ниже `SEARCH_MIN_SIMILARITY=0.45`, пустой запрос) — `status="not_found"` с сообщением,
 без исключений. Технические ошибки (модель, подключение к БД, SQL, формат вектора) — `EmbeddingError` /
 `RetrievalStorageError` (наследники `RetrievalError`) с исходной причиной в `__cause__`, в лог пишутся.
+
+### Скорость и таймауты
+
+- **Модель эмбеддингов** (~14 с на загрузку) прогревается один раз при старте backend'а:
+  `from agent import warmup; warmup()`. Вручную / проверить: `python main.py warmup`.
+- **Поиск по плану** — `retrieve_many`: эмбеддинги всех запросов считаются одним батчем, все
+  SQL-запросы идут через одно соединение (`KnowledgeStore` по-прежнему закрывается в `with`).
+  `retrieve(..., vector=...)` позволяет передать уже посчитанный вектор.
+- **Каталог процессов** кэшируется в памяти процесса на `CATALOG_TTL_SECONDS=300` (0 — без кэша);
+  `get_process_catalog(settings, force=True)` / `clear_process_catalog_cache()` — перечитать
+  после переиндексации.
+- **Промпт ответа без дублей**: чанки, относящиеся к шагам с полным `content` в промпт не попадают
+  (текст шага и так есть в `steps`).
+- **Таймауты**: один HTTP-запрос к LLM — `LLM_TIMEOUT_SECONDS=30`, повторов `LLM_MAX_RETRIES=1`,
+  всё сообщение целиком — `AGENT_TIMEOUT_SECONDS=60` (превышение → `status="not_found"` с
+  сообщением «Сервис не ответил вовремя…»); БД — `POSTGRES_CONNECT_TIMEOUT=5`,
+  `POSTGRES_STATEMENT_TIMEOUT_MS=10000`.
 
 ## Docker
 

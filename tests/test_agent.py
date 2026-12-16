@@ -42,6 +42,8 @@ from agent import (  # noqa: E402
     DocAgent,
     ProcessRef,
 )
+from agent import catalog as catalog_module  # noqa: E402
+from agent.executor import ExecutionResult, format_retrieved_materials  # noqa: E402
 from agent.prompts import ANALYZER_SYSTEM  # noqa: E402
 from rag1c.config import PROJECT_ROOT as RAG_PROJECT_ROOT  # noqa: E402
 from rag1c.config import Settings  # noqa: E402
@@ -799,6 +801,153 @@ def test_attachment_paths_are_absolute() -> None:
     assert Path(image.path) == (RAG_PROJECT_ROOT / "images/img1.png").resolve()
     assert Path(file.path).is_absolute()
     assert file.path == docs_abs_path("ERP/Производство без заказа 1.docx")
+
+
+# ---------- 20. кэш каталога процессов ----------
+
+
+@test
+def test_process_catalog_is_cached() -> None:
+    calls = {"count": 0}
+
+    def fake_load(settings: Settings) -> list[ProcessRef]:
+        calls["count"] += 1
+        return list(CATALOG)
+
+    original = catalog_module.load_process_catalog
+    catalog_module.load_process_catalog = fake_load
+    catalog_module.clear_process_catalog_cache()
+    try:
+        settings = Settings().model_copy(update={"catalog_ttl_seconds": 300.0})
+        first = catalog_module.get_process_catalog(settings)
+        second = catalog_module.get_process_catalog(settings)
+        assert calls["count"] == 1, "каталог должен читаться из БД один раз"
+        assert [r.id for r in first] == [r.id for r in second] == [4, 10, 13]
+        # force=True перечитывает из БД
+        catalog_module.get_process_catalog(settings, force=True)
+        assert calls["count"] == 2, calls
+        # сброс кэша — следующий запрос снова читает БД
+        catalog_module.clear_process_catalog_cache()
+        catalog_module.get_process_catalog(settings)
+        assert calls["count"] == 3, calls
+    finally:
+        catalog_module.load_process_catalog = original
+        catalog_module.clear_process_catalog_cache()
+
+
+@test
+def test_process_catalog_ttl_zero_disables_cache() -> None:
+    calls = {"count": 0}
+
+    def fake_load(settings: Settings) -> list[ProcessRef]:
+        calls["count"] += 1
+        return list(CATALOG)
+
+    original = catalog_module.load_process_catalog
+    catalog_module.load_process_catalog = fake_load
+    catalog_module.clear_process_catalog_cache()
+    try:
+        settings = Settings().model_copy(update={"catalog_ttl_seconds": 0.0})
+        catalog_module.get_process_catalog(settings)
+        catalog_module.get_process_catalog(settings)
+        assert calls["count"] == 2, calls
+    finally:
+        catalog_module.load_process_catalog = original
+        catalog_module.clear_process_catalog_cache()
+
+
+# ---------- 21. без дубля текста шагов и чанков в промпте ----------
+
+
+@test
+def test_materials_do_not_duplicate_step_text_in_chunks() -> None:
+    execution = ExecutionResult(depth="step", process_id=4, status="success")
+    execution.steps = [
+        RetrievedStep(
+            id=1,
+            process_id=4,
+            order_number=1,
+            title="Шаг 1",
+            short_description="кратко",
+            content="Полный текст шага один.",
+            previous_step_id=None,
+            next_step_id=None,
+            similarity=0.9,
+        )
+    ]
+    execution.chunks = [
+        RetrievedChunk(
+            id=7, step_id=1, process_id=4, order_number=1,
+            content="Полный текст шага один.", similarity=0.8,
+        ),
+        RetrievedChunk(
+            id=8, step_id=2, process_id=4, order_number=2,
+            content="Фрагмент шага, которого нет в steps.", similarity=0.7,
+        ),
+    ]
+    materials = format_retrieved_materials(execution)
+    assert materials.count("Полный текст шага один.") == 1, materials
+    assert "Фрагмент шага, которого нет в steps." in materials, materials
+
+
+@test
+def test_materials_keep_chunks_when_step_has_no_content() -> None:
+    execution = ExecutionResult(depth="detail", process_id=4, status="success")
+    execution.steps = [
+        RetrievedStep(
+            id=1, process_id=4, order_number=1, title="Шаг 1", short_description="кратко",
+            content=None, previous_step_id=None, next_step_id=None, similarity=0.9,
+        )
+    ]
+    execution.chunks = [
+        RetrievedChunk(
+            id=7, step_id=1, process_id=4, order_number=1,
+            content="Фрагмент текста шага.", similarity=0.8,
+        )
+    ]
+    materials = format_retrieved_materials(execution)
+    assert "Фрагмент текста шага." in materials, materials
+
+
+# ---------- 22. общий лимит времени на сообщение ----------
+
+
+class SlowLLM:
+    def __init__(self, delay: float = 1.0) -> None:
+        self._delay = delay
+
+    async def complete(self, system: str, user: str) -> str:
+        await asyncio.sleep(self._delay)
+        return "поздний ответ"
+
+    async def complete_json(self, system: str, user: str) -> str:
+        await asyncio.sleep(self._delay)
+        return plan_json()
+
+
+@test
+def test_message_timeout_returns_friendly_answer() -> None:
+    from agent.agent import DEFAULT_TIMEOUT_MESSAGE
+
+    agent = DocAgent(
+        settings=Settings(),
+        agent_settings=AgentSettings().model_copy(update={"agent_timeout_seconds": 0.05}),
+        llm=SlowLLM(1.0),
+        retrieval=FakeRetrieval(lambda q, d, p: make_result(depth=d, process_id=p)),
+        process_catalog=lambda: list(CATALOG),
+    )
+    result = run(agent, "Как оформить производство без заказа?")
+    assert result.status == "not_found", result.status
+    assert result.message == DEFAULT_TIMEOUT_MESSAGE, result.message
+    assert result.attachments == []
+
+
+@test
+def test_llm_settings_have_short_timeouts() -> None:
+    settings = AgentSettings()
+    assert settings.llm_timeout_seconds <= 30.0, settings.llm_timeout_seconds
+    assert settings.llm_max_retries <= 1, settings.llm_max_retries
+    assert settings.agent_timeout_seconds > 0
 
 
 # ---------- запуск ----------

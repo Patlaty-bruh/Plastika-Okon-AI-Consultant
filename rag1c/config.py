@@ -25,6 +25,12 @@ class Settings(BaseSettings):
     postgres_db: str = "consultant_rag"
     postgres_user: str = "consultant"
     postgres_password: str = "consultant"
+    # Таймауты БД: подключение (сек) и выполнение одного запроса (мс).
+    postgres_connect_timeout: int = 5
+    postgres_statement_timeout_ms: int = 10000
+
+    # Кэш списка процессов в памяти процесса (сек); 0 — без кэша.
+    catalog_ttl_seconds: float = 300.0
 
     embedding_model: str = "Qwen/Qwen3-Embedding-0.6B"
     embedding_dim: int = 1024
@@ -59,4 +65,6 @@ class Settings(BaseSettings):
             "dbname": self.postgres_db,
             "user": self.postgres_user,
             "password": self.postgres_password,
+            "connect_timeout": self.postgres_connect_timeout,
+            "options": f"-c statement_timeout={self.postgres_statement_timeout_ms}",
         }

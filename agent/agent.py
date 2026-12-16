@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Sequence
 from typing import Any
 
 from agent.analyzer import build_search_plan
-from agent.catalog import ProcessCatalog, load_process_catalog
+from agent.catalog import ProcessCatalog, get_process_catalog
 from agent.config import AgentSettings
 from agent.executor import (
     RetrievalCall,
@@ -20,11 +21,24 @@ from agent.response_generator import generate_answer, generate_smalltalk_answer
 from agent.schemas import AgentResult, AgentState, CurrentTopic, Message
 from agent.state import apply_plan_to_state, normalize_history, normalize_state
 from rag1c.config import Settings
+from rag1c.embeddings import warmup_embeddings
 from rag1c.retrieval import retrieve
 
 log = logging.getLogger(__name__)
 
 DEFAULT_CLARIFICATION = "Уточните, пожалуйста, о каком процессе или операции в 1С идёт речь."
+DEFAULT_TIMEOUT_MESSAGE = (
+    "Сервис не ответил вовремя. Попробуйте повторить вопрос — если ошибка повторяется, "
+    "сообщите администратору."
+)
+
+
+def warmup(settings: Settings | None = None) -> None:
+    """Прогреть модель эмбеддингов при старте приложения.
+
+    Вызывать один раз при запуске backend'а: без прогрева первый запрос ~14 с грузит модель.
+    """
+    warmup_embeddings(settings)
 
 
 class DocAgent:
@@ -57,7 +71,7 @@ class DocAgent:
         self._llm = llm or DeepSeekLLM(self._agent_settings)
         self._retrieval = retrieval
         self._process_catalog: ProcessCatalog = process_catalog or (
-            lambda: load_process_catalog(self._settings)
+            lambda: get_process_catalog(self._settings)
         )
 
     async def process_message(
@@ -73,6 +87,25 @@ class DocAgent:
         :param state: текущее состояние диалога (`AgentState` или dict) либо None.
         :return: `AgentResult` со статусом, текстом, вложениями и обновлённым состоянием.
         """
+        timeout = self._agent_settings.agent_timeout_seconds
+        try:
+            async with asyncio.timeout(timeout):
+                return await self._process_message(message, history, state)
+        except TimeoutError:
+            log.error("Обработка сообщения превысила лимит %s с", timeout)
+            return AgentResult(
+                status="not_found",
+                message=DEFAULT_TIMEOUT_MESSAGE,
+                state=normalize_state(state),
+            )
+
+    async def _process_message(
+        self,
+        message: str,
+        history: Sequence["Message | dict[str, Any]"] | None = None,
+        state: "AgentState | dict[str, Any] | None" = None,
+    ) -> AgentResult:
+        """Основная обработка сообщения (без внешнего ограничения времени)."""
         text = (message or "").strip()
         if not text:
             raise ValueError("Пустое сообщение пользователя")
