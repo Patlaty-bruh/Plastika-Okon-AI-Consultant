@@ -1,4 +1,4 @@
-"""FastAPI-приложение Backend-сервиса: Telegram webhook → очередь → RAG-агент → ответы."""
+"""FastAPI-приложение Backend-сервиса: Telegram Long Polling → очередь → RAG-агент → ответы."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from backend.app.api.routes import build_router
 from backend.app.config import BackendSettings
 from backend.app.database.dialog import DialogStore, wait_for_database
 from backend.app.services.agent_client import AgentClient
+from backend.app.services.polling import TelegramPoller
 from backend.app.services.telegram import TelegramClient
 from backend.app.services.worker import MessageWorker
 
@@ -53,16 +54,25 @@ def create_app(
         ag = agent or AgentClient(app_settings)
         worker = MessageWorker(app_settings, agent=ag, telegram=tg, store=db)
         worker.start()
+        poller: TelegramPoller | None = None
+        if app_settings.telegram_polling_enabled:
+            poller = TelegramPoller(app_settings, telegram=tg, store=db, worker=worker)
+            poller.start()
         app.state.settings = app_settings
         app.state.store = db
         app.state.worker = worker
+        app.state.poller = poller
         log.info(
-            "Backend запущен: очередь maxsize=%d, разрешённые chat_id: %s",
-            app_settings.queue_maxsize, sorted(app_settings.allowed_chat_ids) or "—",
+            "Backend запущен: long polling=%s, очередь maxsize=%d, разрешённые chat_id: %s",
+            app_settings.telegram_polling_enabled, app_settings.queue_maxsize,
+            sorted(app_settings.allowed_chat_ids) or "—",
         )
         try:
             yield
         finally:
+            # сначала останавливаем приём новых сообщений, затем consumer и HTTP-клиенты
+            if poller is not None:
+                await poller.stop()
             await worker.stop()
             for client in (ag, tg):
                 close = getattr(client, "aclose", None)

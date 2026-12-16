@@ -1,4 +1,4 @@
-"""Клиент Telegram Bot API (httpx, без SDK): sendMessage / sendPhoto / sendDocument.
+"""Клиент Telegram Bot API (httpx, без SDK): getUpdates / sendMessage / sendPhoto / sendDocument.
 
 URL запросов содержит токен бота — в логи попадают только имена методов и описания ошибок.
 """
@@ -25,9 +25,10 @@ class TelegramError(RuntimeError):
 
 class TelegramClient:
     def __init__(self, settings: BackendSettings, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self._timeout = settings.telegram_timeout_seconds
         self._client = httpx.AsyncClient(
             base_url=f"{settings.telegram_api_base.rstrip('/')}/bot{settings.bot_token}",
-            timeout=settings.telegram_timeout_seconds,
+            timeout=self._timeout,
             transport=transport,
         )
 
@@ -35,9 +36,10 @@ class TelegramClient:
         await self._client.aclose()
 
     async def _call(self, method: str, *, data: dict[str, str] | None = None,
-                    files: dict[str, tuple[str, bytes]] | None = None) -> Any:
+                    files: dict[str, tuple[str, bytes]] | None = None,
+                    timeout: float | None = None) -> Any:
         try:
-            response = await self._client.post(f"/{method}", data=data, files=files)
+            response = await self._client.post(f"/{method}", data=data, files=files, timeout=timeout)
         except httpx.HTTPError as exc:
             # сообщение исключения httpx может содержать URL с токеном — не пробрасываем его текст
             raise TelegramError(f"Telegram {method}: сеть недоступна ({type(exc).__name__})") from None
@@ -67,15 +69,20 @@ class TelegramClient:
         payload = file_path.read_bytes()
         await self._call("sendDocument", data=data, files={"document": (file_path.name, payload)})
 
+    # --- long polling ---
+    async def get_updates(self, offset: int | None, timeout: int) -> list[dict[str, Any]]:
+        """getUpdates: long polling с подтверждением через offset (update_id + 1)."""
+        data = {"timeout": str(timeout), "allowed_updates": '["message"]'}
+        if offset is not None:
+            data["offset"] = str(offset)
+        # ждём ответ дольше, чем длится сам long polling
+        request_timeout = max(self._timeout, timeout + 15.0)
+        result = await self._call("getUpdates", data=data, timeout=request_timeout)
+        return result if isinstance(result, list) else []
+
     # --- служебные методы (CLI) ---
     async def get_me(self) -> dict[str, Any]:
         return await self._call("getMe") or {}
-
-    async def set_webhook(self, url: str, secret: str | None) -> dict[str, Any]:
-        data = {"url": url, "allowed_updates": '["message"]'}
-        if secret:
-            data["secret_token"] = secret
-        return await self._call("setWebhook", data=data) or {}
 
     async def delete_webhook(self) -> dict[str, Any]:
         return await self._call("deleteWebhook") or {}

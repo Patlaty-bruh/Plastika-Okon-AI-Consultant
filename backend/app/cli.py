@@ -1,9 +1,9 @@
-"""CLI Backend-сервиса: настройка Telegram webhook и диагностика.
+"""CLI Backend-сервиса: диагностика Telegram и отправка тестового сообщения.
 
 Примеры (в контейнере):
     docker compose run --rm backend python -m backend.app.cli get-me
-    docker compose run --rm backend python -m backend.app.cli set-webhook https://example.com/telegram/webhook
     docker compose run --rm backend python -m backend.app.cli webhook-info
+    docker compose run --rm backend python -m backend.app.cli delete-webhook
     docker compose run --rm backend python -m backend.app.cli send-test 123456789 "проверка"
 """
 
@@ -23,9 +23,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="backend.app.cli", description="Telegram CLI для backend'а")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("get-me", help="проверить токен бота (getMe)")
-    set_webhook = sub.add_parser("set-webhook", help="установить webhook (секрет берётся из TELEGRAM_WEBHOOK_SECRET)")
-    set_webhook.add_argument("url")
-    sub.add_parser("delete-webhook", help="удалить webhook")
+    sub.add_parser("delete-webhook", help="удалить webhook (нужно для Long Polling)")
     sub.add_parser("webhook-info", help="показать getWebhookInfo")
     send_test = sub.add_parser("send-test", help="отправить тестовое текстовое сообщение")
     send_test.add_argument("chat_id", type=int)
@@ -38,8 +36,6 @@ async def run(args: argparse.Namespace, settings: BackendSettings) -> int:
     try:
         if args.command == "get-me":
             result: Any = await telegram.get_me()
-        elif args.command == "set-webhook":
-            result = await telegram.set_webhook(args.url, settings.webhook_secret)
         elif args.command == "delete-webhook":
             result = await telegram.delete_webhook()
         elif args.command == "webhook-info":

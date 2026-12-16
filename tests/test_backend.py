@@ -1,21 +1,27 @@
-"""Тесты Backend-сервиса (Telegram-шлюз) с заглушками Telegram, агента и хранилища.
+"""Тесты Backend-сервиса (Telegram Long Polling → очередь → агент) с заглушками Telegram, агента и хранилища.
 
 Запуск:  .venv\\Scripts\\python tests\\test_backend.py
 
 Сценарии:
-  1.  Webhook с неверным секретом — 403, сообщение не ставится в очередь.
-  2.  Webhook от постороннего chat_id — 200 ok, сообщение не обрабатывается.
-  3.  Повторная доставка update_id — обрабатывается один раз.
-  4.  Успешный сценарий: агент вызван, текст и вложения отправлены, история и state сохранены.
-  5.  Второе сообщение получает историю (последние 20) и state первого.
-  6.  Два сообщения подряд обрабатываются строго последовательно (без наложения).
-  7.  Вложения: несуществующий файл, путь вне базы знаний, недопустимое расширение — отклонены.
-  8.  Ошибка отправки одного вложения не мешает остальным и не останавливает consumer.
-  9.  Ошибка агента — пользователю ERROR_REPLY, consumer продолжает работу.
-  10. Переполнение очереди — webhook всё равно отвечает 200.
-  11. AgentClient: валидный ответ → AgentResult; битый ответ → AgentClientError.
-  12. healthcheck backend'а.
-  13. Хранилище диалогов в PostgreSQL (если БД доступна): state и история переживают «перезапуск».
+  1.  На старте активный webhook удаляется один раз (deleteWebhook), при каждом сообщении — нет.
+  2.  Если webhook не установлен — deleteWebhook не вызывается.
+  3.  Сообщение от постороннего chat_id/user_id не ставится в очередь; разрешённый user в другом чате — обрабатывается.
+  4.  Текстовое сообщение из polling попадает в очередь, агент отвечает, текст и вложения отправлены, история и state сохранены.
+  5.  Повторная доставка update_id — обрабатывается один раз.
+  6.  Неподдерживаемый тип сообщения (без текста) — вежливый ответ, polling продолжается.
+  7.  Второе сообщение получает историю (последние 20) и state первого.
+  8.  Три сообщения обрабатываются строго последовательно (без наложения).
+  9.  Вложения: несуществующий файл, путь вне базы знаний, недопустимое расширение — отклонены.
+  10. Ошибка отправки одного вложения не мешает остальным и не останавливает consumer.
+  11. Ошибка агента — пользователю ERROR_REPLY, polling и consumer продолжают работу.
+  12. Переполнение очереди — polling продолжается, offset двигается дальше.
+  13. Ошибка getUpdates — poller повторяет запрос и продолжает работу.
+  14. offset подтверждает полученные обновления (update_id + 1).
+  15. При остановке приложения poller завершается (запросы getUpdates прекращаются).
+  16. TELEGRAM_POLLING_ENABLED=false — polling не запускается.
+  17. AgentClient: валидный ответ → AgentResult; битый ответ → AgentClientError.
+  18. healthcheck backend'а.
+  19. Хранилище диалогов в PostgreSQL (если БД доступна): state и история переживают «перезапуск».
 """
 
 from __future__ import annotations
@@ -38,12 +44,13 @@ from agent.schemas import AgentResult, AgentState, Attachment, CurrentTopic, Mes
 from backend.app.config import BackendSettings  # noqa: E402
 from backend.app.main import create_app  # noqa: E402
 from backend.app.services.agent_client import AgentClient, AgentClientError  # noqa: E402
+from backend.app.services.polling import UNSUPPORTED_REPLY  # noqa: E402
 from backend.app.services.telegram import TelegramError  # noqa: E402
 from backend.app.services.worker import ERROR_REPLY  # noqa: E402
 
 TESTS = []
-SECRET = "test-secret"
 CHAT_ID = 42
+USER_ID = 42
 
 
 def test(func):
@@ -84,9 +91,43 @@ class FakeStore:
 
 
 class FakeTelegram:
-    def __init__(self, fail_on: str | None = None) -> None:
+    """Заглушка Telegram Bot API: отдаёт заранее заданные пачки обновлений getUpdates."""
+
+    def __init__(
+        self,
+        batches: list[list[dict]] | None = None,
+        *,
+        webhook_url: str = "",
+        fail_on: str | None = None,
+        fail_updates: int = 0,
+    ) -> None:
         self.sent: list[tuple] = []
         self.fail_on = fail_on
+        self.batches: list[list[dict]] = list(batches or [])
+        self.webhook_url = webhook_url
+        self.webhook_info_calls = 0
+        self.deleted_webhooks = 0
+        self.offsets: list[int | None] = []
+        self.fail_updates = fail_updates
+
+    async def get_webhook_info(self) -> dict:
+        self.webhook_info_calls += 1
+        return {"url": self.webhook_url}
+
+    async def delete_webhook(self) -> dict:
+        self.deleted_webhooks += 1
+        self.webhook_url = ""
+        return True
+
+    async def get_updates(self, offset: int | None, timeout: int) -> list[dict]:
+        self.offsets.append(offset)
+        if self.fail_updates > 0:
+            self.fail_updates -= 1
+            raise TelegramError("Telegram getUpdates: сеть недоступна (ConnectError)")
+        if self.batches:
+            return self.batches.pop(0)
+        await asyncio.sleep(0.01)
+        return []
 
     async def send_message(self, chat_id: int, text: str) -> None:
         self.sent.append(("message", chat_id, text))
@@ -132,15 +173,18 @@ class FakeAgent:
 # ---------- вспомогательные функции ----------
 
 
-def _update(update_id: int, text: str | None = "вопрос", chat_id: int = CHAT_ID) -> dict:
-    message: dict = {"chat": {"id": chat_id}}
+def _update(
+    update_id: int,
+    text: str | None = "вопрос",
+    chat_id: int = CHAT_ID,
+    user_id: int = USER_ID,
+) -> dict:
+    message: dict = {"chat": {"id": chat_id}, "from": {"id": user_id}}
     if text is not None:
         message["text"] = text
+    else:
+        message["photo"] = [{"file_id": "photo-1"}]
     return {"update_id": update_id, "message": message}
-
-
-def _headers(secret: str = SECRET) -> dict[str, str]:
-    return {"X-Telegram-Bot-Api-Secret-Token": secret}
 
 
 def _settings(tmp: Path, **overrides) -> BackendSettings:
@@ -150,11 +194,13 @@ def _settings(tmp: Path, **overrides) -> BackendSettings:
     images.mkdir(exist_ok=True)
     values = dict(
         telegram_bot_token="123:token",
-        telegram_webhook_secret=SECRET,
         allowed_chat_id=str(CHAT_ID),
         knowledge_base_path=docs,
         images_path=images,
         queue_maxsize=100,
+        telegram_polling_enabled=True,
+        telegram_poll_timeout_seconds=1,
+        telegram_poll_retry_seconds=0.01,
     )
     values.update(overrides)
     return BackendSettings(**values)
@@ -189,51 +235,68 @@ def _make_files(tmp: Path) -> dict[str, Path]:
     return files
 
 
+def _run_polling(settings: BackendSettings, telegram: FakeTelegram, store: FakeStore, agent: FakeAgent):
+    """Запустить приложение с polling в TestClient и вернуть его как контекстный менеджер."""
+    app = create_app(settings, store=store, telegram=telegram, agent=agent)
+    return app
+
+
 # ---------- тесты ----------
 
 
 @test
-def webhook_rejects_wrong_secret() -> None:
+def webhook_removed_once_on_start() -> None:
     with tempfile.TemporaryDirectory() as tmp:
-        store, telegram, agent = FakeStore(), FakeTelegram(), FakeAgent()
-        app = create_app(_settings(Path(tmp)), store=store, telegram=telegram, agent=agent)
+        store, agent = FakeStore(), FakeAgent()
+        telegram = FakeTelegram(
+            [[_update(1, "первый")]], webhook_url="https://old.example.com/telegram/webhook"
+        )
+        app = _run_polling(_settings(Path(tmp)), telegram, store, agent)
         with TestClient(app) as client:
-            response = client.post("/telegram/webhook", json=_update(1), headers=_headers("wrong"))
-            time.sleep(0.1)
-        assert response.status_code == 403, response.text
-        assert not agent.calls and not store.updates
-
-
-@test
-def webhook_rejects_stranger_chat() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        store, telegram, agent = FakeStore(), FakeTelegram(), FakeAgent()
-        app = create_app(_settings(Path(tmp)), store=store, telegram=telegram, agent=agent)
-        with TestClient(app) as client:
-            response = client.post("/telegram/webhook", json=_update(1, chat_id=999), headers=_headers())
-            time.sleep(0.1)
-        assert response.status_code == 200, response.text
-        assert response.json() == {"ok": True}
-        assert not agent.calls and not store.messages
-
-
-@test
-def webhook_deduplicates_update_id() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        store, telegram, agent = FakeStore(), FakeTelegram(), FakeAgent()
-        app = create_app(_settings(Path(tmp)), store=store, telegram=telegram, agent=agent)
-        with TestClient(app) as client:
-            for _ in range(3):
-                response = client.post("/telegram/webhook", json=_update(7), headers=_headers())
-                assert response.status_code == 200, response.text
             _wait_until(lambda: len(telegram.sent) >= 1)
-            time.sleep(0.1)
-        assert len(agent.calls) == 1, agent.calls
-        assert store.messages.count((CHAT_ID, "user", "вопрос")) == 1
+            client.get("/health")
+        assert telegram.deleted_webhooks == 1, telegram.deleted_webhooks
+        assert telegram.webhook_info_calls == 1, telegram.webhook_info_calls
+        assert agent.calls and agent.calls[0][0] == "первый"
 
 
 @test
-def success_sends_text_and_attachments_and_saves_turn() -> None:
+def webhook_absent_is_not_deleted() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        store, agent = FakeStore(), FakeAgent()
+        telegram = FakeTelegram(webhook_url="")
+        app = _run_polling(_settings(Path(tmp)), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: telegram.webhook_info_calls >= 1)
+            client.get("/health")
+        assert telegram.deleted_webhooks == 0, telegram.deleted_webhooks
+        assert telegram.webhook_info_calls == 1
+
+
+@test
+def stranger_chat_and_user_are_ignored() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        store, telegram, agent = FakeStore(), FakeTelegram(), FakeAgent()
+        telegram.batches = [
+            [
+                _update(1, "чужой чат", chat_id=999, user_id=999),
+                _update(2, "чужой юзер", chat_id=-100500, user_id=777),
+                _update(3, "разрешённый юзер в группе", chat_id=-100500, user_id=CHAT_ID),
+            ]
+        ]
+        app = _run_polling(_settings(Path(tmp)), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: len(telegram.sent) >= 1)
+            client.get("/health")
+            _wait_until(lambda: telegram.offsets and telegram.offsets[-1] is not None and telegram.offsets[-1] >= 4)
+        assert len(agent.calls) == 1, agent.calls
+        assert agent.calls[0][0] == "разрешённый юзер в группе"
+        assert telegram.sent == [("message", -100500, "Ответ на: разрешённый юзер в группе")]
+        assert 3 in store.updates and 1 not in store.updates and 2 not in store.updates
+
+
+@test
+def text_message_from_polling_reaches_agent_and_sends_attachments() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         files = _make_files(tmp_path)
@@ -246,13 +309,12 @@ def success_sends_text_and_attachments_and_saves_turn() -> None:
             ],
             state=AgentState(current_topic=CurrentTopic(title="Оформление производства", process_id=15)),
         )
-        store, telegram = FakeStore(), FakeTelegram()
+        store, telegram = FakeStore(), FakeTelegram([[_update(1, "Как оформить?")]])
         agent = FakeAgent(lambda m, h, s: result)
-        app = create_app(_settings(tmp_path), store=store, telegram=telegram, agent=agent)
+        app = _run_polling(_settings(tmp_path), telegram, store, agent)
         with TestClient(app) as client:
-            response = client.post("/telegram/webhook", json=_update(1, "Как оформить?"), headers=_headers())
-            assert response.status_code == 200, response.text
             _wait_until(lambda: len(telegram.sent) >= 3)
+            client.get("/health")
         assert telegram.sent[0] == ("message", CHAT_ID, "Ответ с вложениями")
         assert telegram.sent[1] == ("photo", CHAT_ID, "step_01.png", "Шаг 1")
         assert telegram.sent[2] == ("document", CHAT_ID, "Инструкция.docx", "Инструкция")
@@ -265,20 +327,50 @@ def success_sends_text_and_attachments_and_saves_turn() -> None:
 
 
 @test
+def duplicate_update_id_is_processed_once() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        store, agent = FakeStore(), FakeAgent()
+        telegram = FakeTelegram([[_update(7)], [_update(7)], [_update(7)]])
+        app = _run_polling(_settings(Path(tmp)), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: len(telegram.sent) >= 1)
+            _wait_until(lambda: telegram.offsets and telegram.offsets[-1] == 8)
+            time.sleep(0.1)
+            client.get("/health")
+        assert len(agent.calls) == 1, agent.calls
+        assert store.messages.count((CHAT_ID, "user", "вопрос")) == 1
+
+
+@test
+def unsupported_message_type_gets_reply_and_polling_continues() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        store, agent = FakeStore(), FakeAgent()
+        telegram = FakeTelegram(
+            [[_update(1, text=None), _update(2, "текстовый вопрос")]]
+        )
+        app = _run_polling(_settings(Path(tmp)), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: len(telegram.sent) >= 2)
+            client.get("/health")
+        assert telegram.sent[0] == ("message", CHAT_ID, UNSUPPORTED_REPLY)
+        assert telegram.sent[1] == ("message", CHAT_ID, "Ответ на: текстовый вопрос")
+        assert [c[0] for c in agent.calls] == ["текстовый вопрос"]
+        assert 1 in store.updates and 2 in store.updates
+
+
+@test
 def second_message_receives_history_and_state() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         first_result = AgentResult(
             status="clarification", message="Уточните, пожалуйста",
             state=AgentState(current_topic=CurrentTopic(title="Оформление производства", process_id=15)),
         )
-        store, telegram = FakeStore(), FakeTelegram()
+        store, telegram = FakeStore(), FakeTelegram([[_update(1, "первый вопрос")], [_update(2, "второй вопрос")]])
         agent = FakeAgent(lambda m, h, s: first_result)
-        app = create_app(_settings(Path(tmp)), store=store, telegram=telegram, agent=agent)
+        app = _run_polling(_settings(Path(tmp)), telegram, store, agent)
         with TestClient(app) as client:
-            client.post("/telegram/webhook", json=_update(1, "первый вопрос"), headers=_headers())
-            _wait_until(lambda: len(agent.calls) >= 1)
-            client.post("/telegram/webhook", json=_update(2, "второй вопрос"), headers=_headers())
             _wait_until(lambda: len(agent.calls) >= 2)
+            client.get("/health")
         assert agent.calls[0][2] == {}, agent.calls[0][2]
         history, state = agent.calls[1][1], agent.calls[1][2]
         assert [(m.role, m.content) for m in history] == [
@@ -290,16 +382,13 @@ def second_message_receives_history_and_state() -> None:
 @test
 def messages_processed_strictly_sequentially() -> None:
     with tempfile.TemporaryDirectory() as tmp:
-        store, telegram = FakeStore(), FakeTelegram()
-        agent = FakeAgent(lambda m, h, s: AgentResult(status="success", message="ok"), delay=0.25)
-        app = create_app(_settings(Path(tmp)), store=store, telegram=telegram, agent=agent)
+        store = FakeStore()
+        telegram = FakeTelegram([[_update(1, "вопрос 1"), _update(2, "вопрос 2"), _update(3, "вопрос 3")]])
+        agent = FakeAgent(lambda m, h, s: AgentResult(status="success", message="ok"), delay=0.15)
+        app = _run_polling(_settings(Path(tmp)), telegram, store, agent)
         with TestClient(app) as client:
-            for update_id in (1, 2, 3):
-                response = client.post(
-                    "/telegram/webhook", json=_update(update_id, f"вопрос {update_id}"), headers=_headers()
-                )
-                assert response.status_code == 200, response.text
             _wait_until(lambda: len(telegram.sent) >= 3, timeout=15)
+            client.get("/health")
         assert [c[0] for c in agent.calls] == ["вопрос 1", "вопрос 2", "вопрос 3"]
         for prev, nxt in zip(agent.finished, agent.started[1:]):
             assert nxt >= prev, "второе сообщение началось до завершения первого"
@@ -324,12 +413,12 @@ def unsafe_attachments_are_rejected() -> None:
                 Attachment(type="file", path=str(files["pdf"])),                # валидный
             ],
         )
-        store, telegram = FakeStore(), FakeTelegram()
-        app = create_app(_settings(tmp_path), store=store, telegram=telegram, agent=FakeAgent(lambda m, h, s: result))
+        store, telegram = FakeStore(), FakeTelegram([[_update(1)]])
+        app = _run_polling(_settings(tmp_path), telegram, store, FakeAgent(lambda m, h, s: result))
         with TestClient(app) as client:
-            client.post("/telegram/webhook", json=_update(1), headers=_headers())
             _wait_until(lambda: any(item[0] in ("photo", "document") for item in telegram.sent))
             time.sleep(0.1)
+            client.get("/health")
         attachments_sent = [item for item in telegram.sent if item[0] in ("photo", "document")]
         assert attachments_sent == [("document", CHAT_ID, "Схема.pdf", None)], attachments_sent
 
@@ -346,13 +435,13 @@ def attachment_error_does_not_stop_others_and_consumer() -> None:
                 Attachment(type="file", path=str(files["doc"])),
             ],
         )
-        store, telegram = FakeStore(), FakeTelegram(fail_on="step_01.png")
-        app = create_app(_settings(tmp_path), store=store, telegram=telegram, agent=FakeAgent(lambda m, h, s: result))
+        store, telegram = FakeStore(), FakeTelegram(
+            [[_update(1, "первый")], [_update(2, "второй")]], fail_on="step_01.png"
+        )
+        app = _run_polling(_settings(tmp_path), telegram, store, FakeAgent(lambda m, h, s: result))
         with TestClient(app) as client:
-            client.post("/telegram/webhook", json=_update(1, "первый"), headers=_headers())
-            _wait_until(lambda: any(item[0] == "document" for item in telegram.sent))
-            client.post("/telegram/webhook", json=_update(2, "второй"), headers=_headers())
             _wait_until(lambda: sum(1 for item in telegram.sent if item[0] == "message") >= 2)
+            client.get("/health")
         kinds = [item[0] for item in telegram.sent]
         assert kinds.count("message") == 2, kinds
         assert kinds.count("document") == 2, kinds
@@ -369,13 +458,12 @@ def agent_error_sends_error_reply_and_continues() -> None:
                     raise AgentClientError("агент недоступен")
                 return await super().process(message, history, state)
 
-        store, telegram = FakeStore(), FakeTelegram()
-        app = create_app(_settings(tmp_path), store=store, telegram=telegram, agent=FailingOnce())
+        store = FakeStore()
+        telegram = FakeTelegram([[_update(1, "сбой")], [_update(2, "нормальный")]])
+        app = _run_polling(_settings(tmp_path), telegram, store, FailingOnce())
         with TestClient(app) as client:
-            client.post("/telegram/webhook", json=_update(1, "сбой"), headers=_headers())
-            _wait_until(lambda: any(item[0] == "message" for item in telegram.sent))
-            client.post("/telegram/webhook", json=_update(2, "нормальный"), headers=_headers())
             _wait_until(lambda: sum(1 for item in telegram.sent if item[0] == "message") >= 2)
+            client.get("/health")
         texts = [item[2] for item in telegram.sent if item[0] == "message"]
         assert texts[0] == ERROR_REPLY, texts
         assert texts[1] == "Ответ на: нормальный", texts
@@ -384,21 +472,79 @@ def agent_error_sends_error_reply_and_continues() -> None:
 
 
 @test
-def queue_overflow_still_returns_ok() -> None:
+def queue_overflow_keeps_polling() -> None:
     with tempfile.TemporaryDirectory() as tmp:
-        store, telegram = FakeStore(), FakeTelegram()
+        store = FakeStore()
+        batch = [_update(i, f"в{i}") for i in range(1, 6)]
+        telegram = FakeTelegram([batch])
         agent = FakeAgent(delay=0.3)
-        app = create_app(_settings(Path(tmp), queue_maxsize=1), store=store, telegram=telegram, agent=agent)
+        app = _run_polling(_settings(Path(tmp), queue_maxsize=1), telegram, store, agent)
         with TestClient(app) as client:
-            responses = [
-                client.post("/telegram/webhook", json=_update(i, f"в{i}"), headers=_headers())
-                for i in range(1, 6)
-            ]
-            _wait_until(lambda: len(telegram.sent) >= 1, timeout=15)
-            time.sleep(1.0)
-        assert all(r.status_code == 200 for r in responses), [r.status_code for r in responses]
+            # poller продолжает опрашивать Telegram и подтверждает все обновления, несмотря на переполнение
+            _wait_until(lambda: telegram.offsets and telegram.offsets[-1] == 6, timeout=20)
+            _wait_until(lambda: len(telegram.offsets) >= 10, timeout=20)
+            client.get("/health")
         assert 1 <= len(agent.calls) < 5, agent.calls
-        assert len(telegram.sent) == len(agent.calls)
+        assert all(uid in store.updates for uid in range(1, 6))
+
+
+@test
+def get_updates_error_does_not_stop_polling() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        store, agent = FakeStore(), FakeAgent()
+        telegram = FakeTelegram([[_update(1, "после сбоя сети")]], fail_updates=2)
+        app = _run_polling(_settings(Path(tmp)), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: len(telegram.sent) >= 1)
+            client.get("/health")
+        assert telegram.sent == [("message", CHAT_ID, "Ответ на: после сбоя сети")]
+        # первые два запроса getUpdates упали (offset ещё не подтверждён), затем offset = 1 + 1 = 2
+        assert telegram.offsets[:3] == [None, None, None], telegram.offsets
+        assert 2 in telegram.offsets
+
+
+@test
+def offset_confirms_received_updates() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        store, agent = FakeStore(), FakeAgent()
+        telegram = FakeTelegram([[_update(5), _update(6)], [_update(9)]])
+        app = _run_polling(_settings(Path(tmp)), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: len(telegram.sent) >= 3)
+            _wait_until(lambda: telegram.offsets and telegram.offsets[-1] == 10)
+            client.get("/health")
+        assert telegram.offsets[0] is None
+        assert 7 in telegram.offsets and 10 in telegram.offsets, telegram.offsets
+
+
+@test
+def poller_stops_cleanly_on_shutdown() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        store, agent = FakeStore(), FakeAgent()
+        telegram = FakeTelegram()
+        app = _run_polling(_settings(Path(tmp)), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: len(telegram.offsets) >= 2)
+            client.get("/health")
+        calls_after_shutdown = len(telegram.offsets)
+        time.sleep(0.2)
+        assert len(telegram.offsets) == calls_after_shutdown, "poller продолжает опрашивать после остановки"
+        assert agent.calls == []
+
+
+@test
+def polling_disabled_does_not_poll() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        store, agent = FakeStore(), FakeAgent()
+        telegram = FakeTelegram([[_update(1)]])
+        app = _run_polling(
+            _settings(Path(tmp), telegram_polling_enabled=False), telegram, store, agent
+        )
+        with TestClient(app) as client:
+            time.sleep(0.2)
+            client.get("/health")
+        assert telegram.offsets == [] and telegram.webhook_info_calls == 0
+        assert agent.calls == []
 
 
 @test
@@ -453,9 +599,42 @@ def agent_client_validates_response() -> None:
 
 
 @test
+def telegram_get_updates_passes_offset_and_timeout() -> None:
+    """getUpdates: параметры запроса (offset, timeout, allowed_updates) и разбор списка обновлений."""
+
+    async def run() -> None:
+        settings = BackendSettings(telegram_bot_token="123:token", telegram_api_base="https://api.telegram.org")
+        from urllib.parse import parse_qs
+
+        from backend.app.services.telegram import TelegramClient
+
+        seen: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append({"path": request.url.path, **{k: v[0] for k, v in parse_qs(request.content.decode()).items()}})
+            return httpx.Response(200, json={"ok": True, "result": [{"update_id": 10, "message": {"text": "x"}}]})
+
+        client = TelegramClient(settings, transport=httpx.MockTransport(handler))
+        try:
+            first = await client.get_updates(None, 25)
+            second = await client.get_updates(11, 25)
+        finally:
+            await client.aclose()
+        assert first == [{"update_id": 10, "message": {"text": "x"}}]
+        assert second == first
+        assert seen[0]["path"] == "/bot123:token/getUpdates"
+        assert seen[0]["timeout"] == "25" and seen[0]["allowed_updates"] == '["message"]'
+        assert "offset" not in seen[0]
+        assert seen[1]["offset"] == "11"
+
+    asyncio.run(run())
+
+
+@test
 def health_returns_ok() -> None:
     with tempfile.TemporaryDirectory() as tmp:
-        app = create_app(_settings(Path(tmp)), store=FakeStore(), telegram=FakeTelegram(), agent=FakeAgent())
+        telegram = FakeTelegram()
+        app = _run_polling(_settings(Path(tmp)), telegram, FakeStore(), FakeAgent())
         with TestClient(app) as client:
             response = client.get("/health")
         assert response.status_code == 200 and response.json() == {"status": "ok"}

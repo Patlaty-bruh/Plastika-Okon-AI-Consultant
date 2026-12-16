@@ -18,12 +18,12 @@ rag1c/pipeline.py       индексация документов (идемпо�
 agent/                  диалоговый RAG-агент (анализ, план поиска, ответ)
 agent/api.py            HTTP API агента: POST /process, GET /health
 agent/Dockerfile        образ сервиса agent
-backend/                Telegram-шлюз (FastAPI): webhook → очередь → агент → ответы и вложения
+backend/                Telegram-шлюз (FastAPI): Long Polling → очередь → агент → ответы и вложения
 backend/app/config.py   настройки backend'а (Telegram, AGENT_URL, БД, пути базы знаний)
 backend/app/database/    история и state диалогов в PostgreSQL (telegram_*)
-backend/app/services/    клиенты Telegram и агента, проверка вложений, очередь сообщений
-backend/app/api/         HTTP-эндпоинты (webhook, health)
-backend/app/cli.py       Telegram CLI (get-me, set-webhook, webhook-info, send-test)
+backend/app/services/    клиенты Telegram и агента, long polling, проверка вложений, очередь сообщений
+backend/app/api/         HTTP-эндпоинты (health)
+backend/app/cli.py       Telegram CLI (get-me, delete-webhook, webhook-info, send-test)
 backend/Dockerfile      образ сервиса backend
 migrations/             SQL-миграции БД и индексы (HNSW, FTS)
 docker-compose.yml      три сервиса: database, agent, backend
@@ -187,12 +187,13 @@ result.state       # {"current_topic": {"title": ..., "process_id": ...}} — в
 
 | Сервис | Кто это | Порты |
 |---|---|---|
-| `database` | PostgreSQL 17 + pgvector; таблицы базы знаний и служебные `telegram_*` | не публикуется |
-| `agent` | RAG-агент как HTTP-сервис (`agent/api.py`): `POST /process`, `GET /health` | не публикуется |
-| `backend` | Telegram-шлюз (FastAPI): webhook → очередь → агент по HTTP → ответы и вложения | `${BACKEND_PORT:-8080}:8000` |
+| `database` | PostgreSQL 17 + pgvector; таблицы базы знаний и служебные `telegram_*` | `127.0.0.1:${POSTGRES_PORT:-5435}:5432` (только loopback — для локального запуска backend'а/CLI) |
+| `agent` | RAG-агент как HTTP-сервис (`agent/api.py`): `POST /process`, `GET /health` | `127.0.0.1:${AGENT_PORT:-8001}:8000` (только loopback — для локального запуска backend'а) |
+| `backend` | Telegram-шлюз (FastAPI): Long Polling → очередь → агент по HTTP → ответы и вложения | не публикуется (webhook не используется) |
 
 Сети: `internal` (`internal: true`) — `database`, `agent`, `backend` общаются по именам сервисов;
-`outbound` — выход в интернет только для `agent` (DeepSeek API) и `backend` (Telegram Bot API).
+`outbound` — `agent` и `backend` (DeepSeek API и Telegram Bot API), а также `database` — только чтобы
+Docker мог опубликовать её loopback-порт (в internal-сети порты не публикуются).
 Тома: `consultant_rag_pgdata` (данные БД, не в образе), `agent_for_okna_hf-cache` (веса модели,
 общий с Agent_for_okna), `./Документация для консультанта` и `./data/images` (база знаний, монтируются).
 Образы собираются из контекста корня: `agent/Dockerfile` и `backend/Dockerfile`.
@@ -207,7 +208,9 @@ rem  том consultant_rag_pgdata при этом сохраняется)
 docker compose up -d --build
 ```
 
-Проверка: `docker compose ps` — все три сервиса `healthy`; `curl http://localhost:8080/health` → `{"status":"ok"}`.
+Проверка: `docker compose ps` — все три сервиса `healthy`; имя сервиса backend в логах
+(`docker compose logs backend | tail`) выдаёт `Long polling запущен`; у бота нет webhook:
+`docker compose run --rm backend python -m backend.app.cli webhook-info` → `"url": ""`.
 
 ### Переменные `.env`
 
@@ -216,11 +219,12 @@ docker compose up -d --build
   Код принимает и `DB_*`, и `POSTGRES_*` (приоритет у `DB_*`).
 - `DEEPSEEK_API` (или `DEEPSEEK_API_KEY`) — ключ LLM.
 - `TELEGRAM_BOT_TOKEN` — токен бота от @BotFather.
-- `TELEGRAM_WEBHOOK_SECRET` — секрет webhook (Telegram присылает его в заголовке
-  `X-Telegram-Bot-Api-Secret-Token`; запросы без верного секрета → 403).
+- `TELEGRAM_POLLING_ENABLED=true` — получать сообщения через Long Polling (backend сам вызывает `getUpdates`);
+  `false` — polling не запускается (удобно при локальном запуске второго
+  экземпляра: два поллера одного бота мешают друг другу). `TELEGRAM_POLL_TIMEOUT_SECONDS=25` — таймаут запроса `getUpdates`.
 - `ALLOWED_CHAT_ID` — chat_id разрешённых пользователей (можно несколько через запятую);
-  сообщения от остальных игнорируются.
-- `AGENT_URL=http://agent:8000`, `BACKEND_PORT=8080` — адрес агента во внутренней сети и порт backend'а на хосте.
+  сообщения от остальных игнорируются (проверяется и chat_id, и user_id).
+- `AGENT_URL=http://agent:8000` — адрес агента во внутренней сети (локальный запуск — `http://127.0.0.1:8001`).
 - `TELEGRAM_API_BASE` — по умолчанию `https://api.telegram.org` (менять только для локальных тестов/mock).
 - Остальные параметры (эмбеддинги, retrieval, таймауты) — как в `.env.example`.
 
@@ -240,38 +244,69 @@ docker compose run --rm agent python main.py search-chunk "запрос" -k 5
 данные сохраняются: `docker compose down` / `docker compose restart database` их не удаляют
 (удаление — только `docker compose down -v` или `docker volume rm consultant_rag_pgdata`).
 
-### Telegram: webhook
+### Telegram: Long Polling
+
+Домен, HTTPS, Nginx и публичный IP не нужны: backend сам опрашивает Telegram (`getUpdates`).
 
 1. Узнать свой chat_id: написать боту и посмотреть `https://api.telegram.org/bot<TOKEN>/getUpdates`.
-2. Вписать `ALLOWED_CHAT_ID=<chat_id>` в `.env` и пересоздать backend: `docker compose up -d backend`.
-3. Настроить webhook (нужен публичный HTTPS-адрес, который проксирует на `http://<host>:8080`):
+2. Вписать `ALLOWED_CHAT_ID=<chat_id>` в `.env` и применить: `docker compose up -d backend`.
+3. Написать боту в Telegram — придёт ответ агента.
+
+При старте backend один раз проверяет `getWebhookInfo` и, если webhook был установлен,
+снимает его через `deleteWebhook` (webhook и Long Polling у одного бота несовместимы).
+Диагностика:
 
 ```bat
 docker compose run --rm backend python -m backend.app.cli get-me
-docker compose run --rm backend python -m backend.app.cli set-webhook https://<ваш-домен>/telegram/webhook
 docker compose run --rm backend python -m backend.app.cli webhook-info
+docker compose run --rm backend python -m backend.app.cli delete-webhook
 ```
 
-Webhook принимается на `POST /telegram/webhook`. Локально (без публичного адреса) можно прогнать
-цепочку через mock Telegram API (`TELEGRAM_API_BASE`) или напрямую вызвать агента изнутри сети:
+Можно проверить агента напрямую изнутри сети (без Telegram):
 
 ```bat
 docker compose exec backend python -c "import json,urllib.request; req=urllib.request.Request('http://agent:8000/process', data=json.dumps({'message':'Как оформить производство без заказа?','history':[],'state':None}).encode(), headers={'Content-Type':'application/json'}); print(json.load(urllib.request.urlopen(req, timeout=120))['status'])"
 ```
 
+### Запуск backend'а локально (без Docker)
+
+Нужны только поднятые `database` и `agent` (их порты опубликованы на loopback):
+
+```bat
+docker compose up -d database agent
+set TELEGRAM_POLLING_ENABLED=false
+set AGENT_URL=http://127.0.0.1:8001
+.venv\Scripts\python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+```
+
+`TELEGRAM_POLLING_ENABLED=false` — потому что polling уже ведёт контейнер `backend` (два поллера
+одного бота мешают друг другу). Чтобы вести polling локально, остановите контейнер: `docker compose stop backend`.
+Подключение к БД берётся из `.env` (`POSTGRES_HOST=localhost`, `POSTGRES_PORT=5435`).
+Проверка: `curl http://127.0.0.1:8000/health` → `{"status":"ok"}`.
+
 ### Как обрабатывается сообщение
 
-1. Webhook проверяет секрет, разрешённый `chat_id`, отсекает повторный `update_id`
-   (таблица `telegram_updates`) и кладёт сообщение в `asyncio.Queue` (maxsize 100).
-2. Telegram сразу получает 200 OK; одно сообщение = один фоновый consumer — сообщения обрабатываются
-   строго по очереди (`queue.task_done()`, ошибка одного сообщения не останавливает обработку).
-3. Backend загружает из БД последние 20 сообщений (`telegram_messages`) и state (`telegram_chats`),
+1. Фоновая задача Long Polling (`backend/app/services/polling.py`) вызывает `getUpdates` с
+   `timeout=TELEGRAM_POLL_TIMEOUT_SECONDS` и `allowed_updates=["message"]`. Следующий запрос
+   передаёт `offset = последний update_id + 1` — так Telegram подтверждает доставку.
+2. Для каждого обновления: проверка, что есть `message` и `chat.id`; разрешён ли chat_id/user_id
+   (`ALLOWED_CHAT_ID`); отсечка повторного `update_id` (таблица `telegram_updates`); текст
+   кладётся в `asyncio.Queue` (maxsize 100). Неподдерживаемый тип (фото, стикер и т. п.) —
+   короткий ответ «Поддерживаются только текстовые сообщения», polling при этом не прерывается.
+   Ошибка `getUpdates` (сеть, Telegram) — лог, пауза и повторный запрос.
+3. Один фоновый consumer (`MessageWorker`) обрабатывает сообщения строго по очереди
+   (`queue.task_done()`, ошибка одного сообщения не останавливает обработку).
+4. Backend загружает из БД последние 20 сообщений (`telegram_messages`) и state (`telegram_chats`),
    вызывает агента `POST /process` и валидирует ответ pydantic-моделью `AgentResult`.
-4. История и state сохраняются до отправки вложений; текст → `sendMessage`, вложения → `sendPhoto`
+5. История и state сохраняются до отправки вложений; текст → `sendMessage`, вложения → `sendPhoto`
    (изображения) / `sendDocument` (docx/pdf) по очереди; ошибка одного вложения логируется,
    остальные всё равно отправляются.
-5. Вложения агента дополнительно проверяются: абсолютный путь, существующий файл, внутри
+6. Вложения агента дополнительно проверяются: абсолютный путь, существующий файл, внутри
    `KNOWLEDGE_BASE_PATH` или `IMAGES_PATH`, допустимое расширение — иначе отклоняется с предупреждением в лог.
+
+Поток: `Telegram → Long Polling → опрос/фильтры → asyncio.Queue → consumer → агент → отправка → пользователь`.
+Агент внутри polling-цикла не вызывается. Polling и consumer запускаются в `lifespan` FastAPI и
+корректно отменяются при остановке приложения.
 
 История и state живут в PostgreSQL (таблицы `telegram_messages`, `telegram_chats`, `telegram_updates`)
 и не теряются при перезапуске контейнеров; очередь — в памяти процесса (при перезапуске необработанные
