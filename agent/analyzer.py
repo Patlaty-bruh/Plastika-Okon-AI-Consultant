@@ -125,6 +125,7 @@ def _normalize_payload(payload: dict[str, Any], catalog: Sequence[ProcessRef]) -
     data["current_topic"] = topic
     data["process_id"] = process_id
     data["depth"] = str(data.get("depth") or "step").strip().lower()
+    data["attach_document"] = _as_bool(data.get("attach_document"))
     return data
 
 

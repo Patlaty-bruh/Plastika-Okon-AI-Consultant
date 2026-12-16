@@ -133,6 +133,7 @@ def plan_json(**overrides) -> str:
         "reset_topic": False,
         "current_topic": {"title": "Производство без заказа", "process_id": 4},
         "depth": "step",
+        "attach_document": False,
         "process_id": 4,
         "queries": ["как добавить продукцию в производство без заказа"],
     }
@@ -271,11 +272,75 @@ def test_question_about_process() -> None:
     ]
     # промпт ответа содержит найденные материалы, а не только вопрос
     assert "Нажмите «Добавить»" in llm.answer_prompts[0]
-    # исходный файл приложен (абсолютный путь)
-    assert any(
-        a.type == "file" and a.path == docs_abs_path("ERP/Производство без заказа 1.docx") and a.description
-        for a in result.attachments
+    # вопрос про шаг (depth="step") — исходный документ не прикладывается
+    assert not any(a.type == "file" for a in result.attachments)
+
+
+@test
+def test_overview_question_attaches_source_document() -> None:
+    """Вопрос о процессе в целом (attach_document=True) — документ приложен, путь абсолютный."""
+    llm = FakeLLM(
+        [plan_json(depth="overview", attach_document=True, queries=["как оформить производство без заказа"])],
+        [answer_json("Процесс нужен, чтобы оформить производство без заказа.")],
     )
+    retrieval = FakeRetrieval(
+        lambda query, depth, process_id: make_result(
+            depth=depth,
+            process_id=process_id,
+            processes=[sample_process()],
+            source_files=sample_files(),
+        )
+    )
+    agent = make_agent(llm, retrieval)
+
+    result = run(agent, "Расскажи про процесс «Производство без заказа»")
+
+    assert result.status == "success"
+    assert retrieval.calls[0]["depth"] == "overview"
+    files = [a for a in result.attachments if a.type == "file"]
+    assert len(files) == 1, files
+    assert files[0].path == docs_abs_path("ERP/Производство без заказа 1.docx")
+    assert files[0].description
+
+
+@test
+def test_follow_up_on_steps_does_not_attach_document() -> None:
+    """Уточняющий вопрос по шагам в том же диалоге — документ процесса не прикладывается."""
+    llm = FakeLLM(
+        [plan_json(depth="overview", attach_document=False, queries=["шаги производства без заказа"])],
+        [answer_json("Шаги процесса: ...")],
+    )
+    retrieval = FakeRetrieval(
+        lambda query, depth, process_id: make_result(
+            depth=depth,
+            process_id=process_id,
+            processes=[sample_process()],
+            steps=[
+                RetrievedStep(
+                    id=1,
+                    process_id=4,
+                    order_number=1,
+                    title="Шаг 1",
+                    short_description="кратко",
+                    content="Откройте документ",
+                    previous_step_id=None,
+                    next_step_id=None,
+                    similarity=0.9,
+                )
+            ],
+            images=sample_images(count=1),
+            source_files=sample_files(),
+        )
+    )
+    agent = make_agent(llm, retrieval)
+    state = {"current_topic": {"title": "Производство без заказа", "process_id": 4}}
+
+    result = run(agent, "А какие шаги нужно выполнить?", state=state)
+
+    assert result.status == "success"
+    assert not any(a.type == "file" for a in result.attachments), result.attachments
+    # иллюстрации к найденным шагам остаются
+    assert any(a.type == "image" for a in result.attachments)
 
 
 # ---------- 2. общий вопрос без привязки к процессу ----------
@@ -459,7 +524,7 @@ def test_smalltalk_without_rag() -> None:
 @test
 def test_multiple_queries_merge() -> None:
     llm = FakeLLM(
-        [plan_json(queries=["добавить продукцию", "указать количество продукции"])],
+        [plan_json(depth="overview", attach_document=True, queries=["добавить продукцию", "указать количество продукции"])],
         [answer_json("Ответ по двум запросам.")],
     )
 
@@ -491,7 +556,7 @@ def test_multiple_queries_merge() -> None:
 
     assert result.status == "success"
     assert [c["query"] for c in retrieval.calls] == ["добавить продукцию", "указать количество продукции"]
-    # результат объединён без дублей
+    # результат объединён без дублей (документ процесса приложен один раз)
     assert len(result.attachments) == 1
     assert llm.answer_prompts  # ответ сформирован
 
@@ -635,16 +700,79 @@ def test_attachment_limits() -> None:
             source_files=sample_files(count=5),
         )
     )
-    agent_settings = AgentSettings(max_images_in_answer=3, max_source_files_in_answer=2)
+    agent_settings = AgentSettings(max_image_steps_in_answer=2, max_source_files_in_answer=2)
     agent = make_agent(llm, retrieval, agent_settings=agent_settings)
 
     result = run(agent, "Опиши детально, какие поля заполнить")
 
     images = [a for a in result.attachments if a.type == "image"]
     files = [a for a in result.attachments if a.type == "file"]
-    assert len(images) == 3, len(images)
-    assert len(files) == 2, len(files)
+    assert len(images) == 7, "у шага 7 картинок — прикладываются все, шаг не обрезается"
+    assert files == [], "на уточняющем вопросе (depth=\"detail\") документ не прикладывается"
     assert retrieval.calls[0]["depth"] == "detail"
+
+    # тот же лимит документов работает для вопроса о процессе в целом
+    llm_overview = FakeLLM(
+        [plan_json(depth="overview", attach_document=True)], [answer_json("Обзор процесса.")]
+    )
+    overview_agent = make_agent(llm_overview, retrieval, agent_settings=agent_settings)
+    overview_result = run(overview_agent, "Расскажи про процесс целиком")
+
+    overview_files = [a for a in overview_result.attachments if a.type == "file"]
+    assert len(overview_files) == 2, len(overview_files)
+
+
+@test
+def test_images_limited_by_number_of_steps() -> None:
+    """Иллюстрации — у N самых релевантных шагов, у каждого шага все его картинки."""
+    llm = FakeLLM([plan_json(depth="step")], [answer_json("Шаги процесса: ...")])
+
+    def step(step_id: int, order: int, similarity: float) -> RetrievedStep:
+        return RetrievedStep(
+            id=step_id,
+            process_id=4,
+            order_number=order,
+            title=f"Шаг {order}",
+            short_description="кратко",
+            content="текст шага",
+            previous_step_id=None,
+            next_step_id=None,
+            similarity=similarity,
+        )
+
+    def image(image_id: int, step_id: int, order: int) -> RetrievedImage:
+        return RetrievedImage(
+            id=image_id,
+            step_id=step_id,
+            order_number=order,
+            image_path=f"images/s{step_id}_{order}.png",
+            description=f"шаг {step_id} рис {order}",
+            caption=f"подпись {step_id}.{order}",
+            highlights=None,
+        )
+
+    retrieval = FakeRetrieval(
+        lambda query, depth, process_id: make_result(
+            depth=depth,
+            process_id=process_id,
+            steps=[step(1, 1, 0.6), step(2, 2, 0.9), step(3, 3, 0.8)],
+            images=[
+                image(1, 1, 1),
+                image(2, 1, 2),
+                image(3, 2, 1),
+                image(4, 2, 2),
+                image(5, 3, 1),
+            ],
+            source_files=sample_files(),
+        )
+    )
+    agent = make_agent(llm, retrieval, agent_settings=AgentSettings(max_image_steps_in_answer=2))
+
+    result = run(agent, "Какие шаги нужно выполнить?")
+
+    descriptions = [a.description for a in result.attachments if a.type == "image"]
+    # самые релевантные — шаги 2 (0.9) и 3 (0.8); у шага 2 обе его картинки, шаг 1 не попал
+    assert descriptions == ["подпись 2.1", "подпись 2.2", "подпись 3.1"], descriptions
 
 
 # ---------- 15. сброс темы на общем вопросе вне темы ----------
@@ -715,7 +843,7 @@ def test_new_topic_does_not_inherit_old_process() -> None:
 
 @test
 def test_scoped_search_empty_falls_back_to_global() -> None:
-    llm = FakeLLM([plan_json()], [answer_json("Остатки смотрят в отчёте «Остатки и доступность товаров».")])
+    llm = FakeLLM([plan_json(depth="overview", attach_document=True)], [answer_json("Остатки смотрят в отчёте «Остатки и доступность товаров».")])
 
     def factory(query, depth, process_id):
         if process_id == 4:
@@ -768,7 +896,7 @@ def test_answer_not_found_by_llm() -> None:
 
 @test
 def test_attachment_paths_are_absolute() -> None:
-    llm = FakeLLM([plan_json(depth="detail")], [answer_json("Ответ по шагам.")])
+    llm = FakeLLM([plan_json(depth="overview", attach_document=True)], [answer_json("Ответ по шагам.")])
     retrieval = FakeRetrieval(
         lambda query, depth, process_id: make_result(
             depth=depth,
@@ -793,7 +921,7 @@ def test_attachment_paths_are_absolute() -> None:
     )
     agent = make_agent(llm, retrieval)
 
-    result = run(agent, "Опиши детально, какие поля заполнить")
+    result = run(agent, "Расскажи про процесс «Производство без заказа»")
 
     image = next(a for a in result.attachments if a.type == "image")
     file = next(a for a in result.attachments if a.type == "file")

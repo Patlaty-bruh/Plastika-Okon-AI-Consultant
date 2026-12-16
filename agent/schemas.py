@@ -57,6 +57,8 @@ class SearchPlan(BaseModel):
     reset_topic: bool = False
     current_topic: CurrentTopic | None = None
     depth: Depth = "step"
+    # прикладывать ли к ответу исходный документ процесса (только вопрос о процессе в целом)
+    attach_document: bool = False
     process_id: int | None = None
     queries: list[str] = Field(default_factory=list)
 
@@ -81,10 +83,12 @@ class SearchPlan(BaseModel):
             self.clarification_question = question
             self.needs_rag = False
             self.queries = []
+            self.attach_document = False
             return self
         self.clarification_question = None
         if not self.needs_rag:
             self.queries = []
+            self.attach_document = False
             return self
         cleaned = [q.strip() for q in self.queries if q and q.strip()]
         if not cleaned:

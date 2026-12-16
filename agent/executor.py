@@ -242,21 +242,40 @@ def format_retrieved_materials(execution: ExecutionResult) -> str:
     return "\n\n".join(sections) if sections else "Материалы не найдены."
 
 
+def select_step_images(execution: ExecutionResult, max_steps: int) -> list[RetrievedImage]:
+    """Иллюстрации к самым релевантным шагам.
+
+    Лимит — на число шагов, а не на число картинок: у выбранных шагов берутся все их
+    иллюстрации (шаг не обрезается посередине). Шаги выбираются по убыванию similarity.
+    """
+    if max_steps <= 0:
+        return []
+    ranked = sorted(
+        execution.steps,
+        key=lambda step: (-(step.similarity or 0.0), step.process_id, step.order_number),
+    )[:max_steps]
+    rank = {step.id: index for index, step in enumerate(ranked)}
+    selected = [image for image in execution.images if image.step_id in rank]
+    selected.sort(key=lambda image: (rank[image.step_id], image.order_number))
+    return selected
+
+
 def build_attachments(
     execution: ExecutionResult,
     *,
-    max_images: int,
+    max_image_steps: int,
     max_source_files: int,
     settings: Settings | None = None,
 ) -> list[Attachment]:
     """Вложения для backend'а: абсолютные пути к картинкам и исходным документам.
 
+    Картинки: все иллюстрации не более чем `max_image_steps` шагов (самые релевантные).
     В БД пути хранятся относительными: иллюстрации — от корня проекта,
     исходные документы — от каталога документации (`settings.docs_dir`).
     """
     settings = settings or Settings()
     attachments: list[Attachment] = []
-    for image in execution.images[: max(0, max_images)]:
+    for image in select_step_images(execution, max_image_steps):
         attachments.append(
             Attachment(
                 type="image",

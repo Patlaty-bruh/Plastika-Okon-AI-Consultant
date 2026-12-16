@@ -173,10 +173,15 @@ class DocAgent:
         if fallback_topic is not None:
             log.info("Тема уточнена по результатам общего поиска: %s", fallback_topic.title)
             new_state = AgentState(current_topic=fallback_topic)
+        # Исходный документ прикладываем только к ответу о процессе в целом (plan.attach_document):
+        # в уточняющих вопросах по шагам и деталям тот же документ повторно не нужен.
+        max_source_files = (
+            self._agent_settings.max_source_files_in_answer if plan.attach_document else 0
+        )
         attachments = build_attachments(
             execution,
-            max_images=self._agent_settings.max_images_in_answer,
-            max_source_files=self._agent_settings.max_source_files_in_answer,
+            max_image_steps=self._agent_settings.max_image_steps_in_answer,
+            max_source_files=max_source_files,
             settings=self._settings,
         )
         return AgentResult(
