@@ -33,6 +33,8 @@ class BackendSettings(BaseSettings):
 
     # --- RAG-агент (внутри Docker-сети — по имени сервиса) ---
     agent_url: str = "http://agent:8000"
+    # Время ожидания ответа агента по HTTP, сек (AGENT_TIMEOUT_SECONDS); должно быть больше
+    # бюджета агента на сообщение (AGENT_MESSAGE_TIMEOUT_SECONDS), чтобы дождаться его ответа
     agent_timeout_seconds: float = 90.0
 
     # --- База данных (общая с базой знаний; те же DB_*/POSTGRES_* переменные) ---

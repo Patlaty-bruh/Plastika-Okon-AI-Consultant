@@ -1059,7 +1059,7 @@ def test_message_timeout_returns_friendly_answer() -> None:
 
     agent = DocAgent(
         settings=Settings(),
-        agent_settings=AgentSettings().model_copy(update={"agent_timeout_seconds": 0.05}),
+        agent_settings=AgentSettings().model_copy(update={"message_timeout_seconds": 0.05}),
         llm=SlowLLM(1.0),
         retrieval=FakeRetrieval(lambda q, d, p: make_result(depth=d, process_id=p)),
         process_catalog=lambda: list(CATALOG),
@@ -1075,7 +1075,28 @@ def test_llm_settings_have_short_timeouts() -> None:
     settings = AgentSettings()
     assert settings.llm_timeout_seconds <= 30.0, settings.llm_timeout_seconds
     assert settings.llm_max_retries <= 1, settings.llm_max_retries
-    assert settings.agent_timeout_seconds > 0
+    assert settings.message_timeout_seconds > 0
+
+
+@test
+def test_timeouts_are_separate_env_vars() -> None:
+    """Агент и backend читают разные переменные: бюджет агента и ожидание backend'а."""
+    import os
+
+    from backend.app.config import BackendSettings
+
+    saved = {k: os.environ.get(k) for k in ("AGENT_MESSAGE_TIMEOUT_SECONDS", "AGENT_TIMEOUT_SECONDS")}
+    os.environ["AGENT_MESSAGE_TIMEOUT_SECONDS"] = "45"
+    os.environ["AGENT_TIMEOUT_SECONDS"] = "90"
+    try:
+        assert AgentSettings().message_timeout_seconds == 45.0
+        assert BackendSettings(telegram_bot_token="1:t").agent_timeout_seconds == 90.0
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 # ---------- запуск ----------

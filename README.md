@@ -184,7 +184,7 @@ result.state       # {"current_topic": {"title": ..., "process_id": ...}} — в
 - **Промпт ответа без дублей**: чанки, относящиеся к шагам с полным `content` в промпт не попадают
   (текст шага и так есть в `steps`).
 - **Таймауты**: один HTTP-запрос к LLM — `LLM_TIMEOUT_SECONDS=30`, повторов `LLM_MAX_RETRIES=1`,
-  всё сообщение целиком — `AGENT_TIMEOUT_SECONDS=60` (превышение → `status="not_found"` с
+  всё сообщение целиком — `AGENT_MESSAGE_TIMEOUT_SECONDS=60` (превышение → `status="not_found"` с
   сообщением «Сервис не ответил вовремя…»); БД — `POSTGRES_CONNECT_TIMEOUT=5`,
   `POSTGRES_STATEMENT_TIMEOUT_MS=10000`.
 
@@ -232,6 +232,9 @@ docker compose up -d --build
 - `ALLOWED_CHAT_ID` — chat_id разрешённых пользователей (можно несколько через запятую);
   сообщения от остальных игнорируются (проверяется и chat_id, и user_id).
 - `AGENT_URL=http://agent:8000` — адрес агента во внутренней сети (локальный запуск — `http://127.0.0.1:8001`).
+- `AGENT_TIMEOUT_SECONDS=90` — сколько backend ждёт ответа агента по HTTP; должно быть больше
+  бюджета агента на сообщение `AGENT_MESSAGE_TIMEOUT_SECONDS=60` (иначе backend отвалится раньше,
+  чем агент вернёт свой ответ).
 - `TELEGRAM_API_BASE` — по умолчанию `https://api.telegram.org` (менять только для локальных тестов/mock).
 - Остальные параметры (эмбеддинги, retrieval, таймауты) — как в `.env.example`.
 

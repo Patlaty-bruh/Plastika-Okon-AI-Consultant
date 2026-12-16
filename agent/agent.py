@@ -87,7 +87,7 @@ class DocAgent:
         :param state: текущее состояние диалога (`AgentState` или dict) либо None.
         :return: `AgentResult` со статусом, текстом, вложениями и обновлённым состоянием.
         """
-        timeout = self._agent_settings.agent_timeout_seconds
+        timeout = self._agent_settings.message_timeout_seconds
         try:
             async with asyncio.timeout(timeout):
                 return await self._process_message(message, history, state)

@@ -32,8 +32,8 @@ class AgentSettings(BaseSettings):
     # Таймаут одного HTTP-запроса к LLM и число повторов при ошибке
     llm_timeout_seconds: float = 30.0
     llm_max_retries: int = 1
-    # Общий лимит времени на обработку одного сообщения (сек)
-    agent_timeout_seconds: float = 60.0
+    # Общий лимит времени агента на обработку одного сообщения, сек (AGENT_MESSAGE_TIMEOUT_SECONDS)
+    message_timeout_seconds: float = Field(60.0, validation_alias="AGENT_MESSAGE_TIMEOUT_SECONDS")
 
     # сколько последних сообщений истории учитывать
     history_limit: int = 20
