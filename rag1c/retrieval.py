@@ -188,7 +188,11 @@ def _storage_call(description: str, func, *args, **kwargs):
         return func(*args, **kwargs)
     except (psycopg.Error, OSError) as exc:
         log.exception("Ошибка БД (%s)", description)
-        raise RetrievalStorageError(f"Ошибка базы знаний ({description}): {exc}") from exc
+        raise RetrievalStorageError(
+            "Не удалось получить данные из базы знаний: база данных недоступна. "
+            "Попробуйте повторить запрос позже. "
+            f"Для разработчика: {description}: {exc}"
+        ) from exc
 
 
 def _open_store(settings: Settings) -> KnowledgeStore:
@@ -196,7 +200,12 @@ def _open_store(settings: Settings) -> KnowledgeStore:
         return KnowledgeStore(settings)
     except (psycopg.Error, OSError) as exc:
         log.exception("Не удалось подключиться к БД")
-        raise RetrievalStorageError(f"Не удалось подключиться к базе знаний: {exc}") from exc
+        raise RetrievalStorageError(
+            "Не удалось подключиться к базе знаний: база данных недоступна. "
+            "Проверьте, что PostgreSQL запущен, и повторите запрос позже. "
+            f"Для разработчика: подключение к PostgreSQL ({settings.postgres_host}:{settings.postgres_port}, "
+            f"база {settings.postgres_db}): {exc}"
+        ) from exc
 
 
 # ---------- поиск ----------
@@ -209,10 +218,18 @@ def _not_found(depth: str, query: str, message: str, process_id: int | None = No
     )
 
 
-def _scope_suffix(process_id: int | None) -> str:
-    if process_id is None:
-        return ""
-    return f" в рамках выбранного процесса (process_id={process_id})"
+def _scope_description(process_id: int | None) -> str:
+    """Область поиска: вся база или конкретный процесс."""
+    return "вся база" if process_id is None else f"process_id={process_id}"
+
+
+def _not_found_message(query: str, details: str) -> str:
+    """Текст «ничего не найдено»: понятный пользователю и с деталями для разработчика."""
+    return (
+        f"По запросу «{query}» в документации ничего не найдено. "
+        "Уточните формулировку или название операции в 1С. "
+        f"Для разработчика: {details}."
+    )
 
 
 # Понижающий коэффициент для ключевых совпадений «по любому слову» (запасной режим OR).
@@ -319,9 +336,12 @@ def _search_processes(
         return _not_found(
             "overview",
             query,
-            f"По запросу «{query}» подходящих процессов не найдено{_scope_suffix(process_id)} "
-            f"(ни по ключевым словам, ни по векторному сходству с порогом {min_similarity:.2f}). "
-            f"Уточните формулировку или название операции в 1С.",
+            _not_found_message(
+                query,
+                f"поиск процессов, глубина overview, область: {_scope_description(process_id)}, "
+                f"порог сходства {min_similarity:.2f}, ключевые слова "
+                f"{'включены' if use_lexical else 'выключены'}, найдено 0",
+            ),
             process_id,
         )
     processes = [
@@ -380,9 +400,12 @@ def _search_chunks(
         return _not_found(
             depth,
             query,
-            f"По запросу «{query}» подходящих фрагментов документации не найдено{_scope_suffix(process_id)} "
-            f"(ни по ключевым словам, ни по векторному сходству с порогом {min_similarity:.2f}). "
-            f"Уточните формулировку или название операции в 1С.",
+            _not_found_message(
+                query,
+                f"поиск фрагментов, глубина {depth}, область: {_scope_description(process_id)}, "
+                f"порог сходства {min_similarity:.2f}, ключевые слова "
+                f"{'включены' if use_lexical else 'выключены'}, найдено 0",
+            ),
             process_id,
         )
 
@@ -481,6 +504,30 @@ def _search_chunks(
     )
 
 
+def _run_search(
+    store: KnowledgeStore,
+    depth: str,
+    vector: np.ndarray,
+    text: str,
+    limit: int,
+    threshold: float,
+    process_id: int | None,
+    settings: Settings,
+) -> RetrievalResult:
+    """Выполнить поиск по уже открытому соединению (выбор strategy по глубине)."""
+    use_lexical = settings.search_hybrid_enabled
+    lexical_weight = settings.search_lexical_weight
+    if depth == "overview":
+        return _search_processes(
+            store, vector, text, limit, threshold, process_id,
+            use_lexical=use_lexical, lexical_weight=lexical_weight,
+        )
+    return _search_chunks(
+        store, vector, text, depth, limit, threshold, process_id,
+        use_lexical=use_lexical, lexical_weight=lexical_weight,
+    )
+
+
 def retrieve(
     query: str,
     depth: str = "step",
@@ -515,29 +562,25 @@ def retrieve(
 
     text = (query or "").strip()
     if not text:
-        return _not_found(depth, query or "", "Пустой запрос: нечего искать.", process_id)
+        return _not_found(
+            depth,
+            query or "",
+            "Пустой запрос: нечего искать. Уточните вопрос. "
+            f"Для разработчика: глубина {depth}, область: {_scope_description(process_id)}.",
+            process_id,
+        )
 
     embedder = embedder or get_embedder(settings)
     vector = _embed_query(embedder, text, settings.embedding_dim)
 
-    own_store = store is None
-    store = _open_store(settings) if own_store else store
-    try:
-        use_lexical = settings.search_hybrid_enabled
-        lexical_weight = settings.search_lexical_weight
-        if depth == "overview":
-            result = _search_processes(
-                store, vector, text, limit, threshold, process_id,
-                use_lexical=use_lexical, lexical_weight=lexical_weight,
+    if store is None:
+        # обычный `with` гарантирует закрытие соединения при любой ошибке внутри поиска
+        with _open_store(settings) as own_store:
+            result = _run_search(
+                own_store, depth, vector, text, limit, threshold, process_id, settings
             )
-        else:
-            result = _search_chunks(
-                store, vector, text, depth, limit, threshold, process_id,
-                use_lexical=use_lexical, lexical_weight=lexical_weight,
-            )
-    finally:
-        if own_store:
-            store.close()
+    else:
+        result = _run_search(store, depth, vector, text, limit, threshold, process_id, settings)
     log.info(
         "Поиск (%s, process_id=%s) по запросу %r: status=%s, процессов=%d, чанков=%d, шагов=%d, изображений=%d",
         depth, process_id, text, result.status, len(result.processes), len(result.chunks),

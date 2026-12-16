@@ -304,11 +304,68 @@ def test_scoped_overview_returns_only_process(settings: Settings) -> None:
     assert res.source_files and all(f.process_id == 3 for f in res.source_files)
 
 
+class _ClosableBrokenStore:
+    """Store, который падает при поиске; считает вызовы close()."""
+
+    closed = 0
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+
+    def __enter__(self) -> "_ClosableBrokenStore":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        type(self).closed += 1
+
+    def search_processes(self, *args, **kwargs):
+        raise psycopg.OperationalError("connection lost")
+
+    def search_chunks(self, *args, **kwargs):
+        raise psycopg.OperationalError("connection lost")
+
+
+@test
+def test_own_store_is_closed_on_db_error(settings: Settings) -> None:
+    import rag1c.retrieval as retrieval_module
+
+    original = retrieval_module.KnowledgeStore
+    _ClosableBrokenStore.closed = 0
+    retrieval_module.KnowledgeStore = _ClosableBrokenStore
+    try:
+        try:
+            retrieve("запрос", "step", settings=settings, embedder=_GoodEmbedder())
+        except RetrievalStorageError:
+            pass
+        else:
+            raise AssertionError("ожидалась RetrievalStorageError")
+        assert _ClosableBrokenStore.closed >= 1, "соединение с БД не закрыто при ошибке поиска"
+    finally:
+        retrieval_module.KnowledgeStore = original
+
+
+@test
+def test_db_error_message_is_clear_and_has_dev_details(settings: Settings) -> None:
+    try:
+        retrieve("запрос", "step", settings=settings, embedder=_GoodEmbedder(), store=_BrokenStore())
+    except RetrievalStorageError as exc:
+        text = str(exc)
+        assert "база данных недоступна" in text, text
+        assert "Для разработчика" in text, text
+    else:
+        raise AssertionError("ожидалась RetrievalStorageError")
+
+
 @test
 def test_scoped_search_can_be_empty(settings: Settings) -> None:
     res = retrieve("рецепт борща", "step", limit=5, process_id=3, settings=settings)
     assert res.status == "not_found", res.status
-    assert "рамках выбранного процесса" in res.message, res.message
+    assert "ничего не найдено" in res.message, res.message
+    assert "Для разработчика" in res.message, res.message
+    assert "process_id=3" in res.message, res.message
     assert res.process_id == 3
 
 

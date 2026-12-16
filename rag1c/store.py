@@ -47,11 +47,17 @@ class KnowledgeStore:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._conn = psycopg.connect(**settings.conninfo_kwargs, autocommit=True)
-        self._conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
-        register_vector(self._conn)
+        try:
+            self._conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            register_vector(self._conn)
+        except Exception:
+            # подключение уже открыто — закрываем, чтобы не течь соединениями при ошибке настройки
+            self._conn.close()
+            raise
 
     def close(self) -> None:
         self._conn.close()
+        log.debug("Соединение с БД закрыто")
 
     def __enter__(self) -> "KnowledgeStore":
         return self
