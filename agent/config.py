@@ -6,7 +6,7 @@ API-ключ берётся из существующего `.env` (переме
 
 from __future__ import annotations
 
-from pydantic import SecretStr
+from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from agent.errors import AgentConfigError
@@ -18,10 +18,13 @@ class AgentSettings(BaseSettings):
         env_file=PROJECT_ROOT / ".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        populate_by_name=True,
     )
 
-    # ключ DeepSeek из .env (переменная DEEPSEEK_API)
-    deepseek_api: SecretStr | None = None
+    # ключ DeepSeek из .env (переменная DEEPSEEK_API или DEEPSEEK_API_KEY)
+    deepseek_api: SecretStr | None = Field(
+        None, validation_alias=AliasChoices("DEEPSEEK_API", "DEEPSEEK_API_KEY")
+    )
 
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_model: str = "deepseek-chat"

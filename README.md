@@ -7,7 +7,7 @@
 ## Структура
 
 ```
-main.py                 CLI (init-db, index, show, retrieve, search-process, search-chunk, stats)
+main.py                 CLI (init-db, index, show, retrieve, search-process, search-chunk, stats, warmup)
 rag1c/config.py         настройки (переменные окружения / .env)
 rag1c/extract.py        разбор docx: процесс → шаги → цель/действия/данные/результат + картинки
 rag1c/chunking.py       смысловой чанкинг шагов
@@ -15,10 +15,22 @@ rag1c/embeddings.py     локальная модель эмбеддингов (
 rag1c/store.py          PostgreSQL + pgvector: схема, запись, поиск, статистика
 rag1c/retrieval.py      retrieval: структурированный результат поиска (overview/step/detail)
 rag1c/pipeline.py       индексация документов (идемпотентно по hash файла)
-migrations/001_init.sql схема БД и индексы (HNSW, FTS)
+agent/                  диалоговый RAG-агент (анализ, план поиска, ответ)
+agent/api.py            HTTP API агента: POST /process, GET /health
+agent/Dockerfile        образ сервиса agent
+backend/                Telegram-шлюз (FastAPI): webhook → очередь → агент → ответы и вложения
+backend/app/config.py   настройки backend'а (Telegram, AGENT_URL, БД, пути базы знаний)
+backend/app/database/    история и state диалогов в PostgreSQL (telegram_*)
+backend/app/services/    клиенты Telegram и агента, проверка вложений, очередь сообщений
+backend/app/api/         HTTP-эндпоинты (webhook, health)
+backend/app/cli.py       Telegram CLI (get-me, set-webhook, webhook-info, send-test)
+backend/Dockerfile      образ сервиса backend
+migrations/             SQL-миграции БД и индексы (HNSW, FTS)
+docker-compose.yml      три сервиса: database, agent, backend
 tests/test_retrieval.py сценарий проверки retrieval (без pytest)
-Dockerfile              образ CLI-приложения
-docker-compose.yml      БД pgvector + приложение
+tests/test_agent.py     сценарии диалогового агента (заглушки LLM/retrieval)
+tests/test_agent_api.py HTTP-слой агента
+tests/test_backend.py   Telegram-шлюз (заглушки Telegram/агента/хранилища)
 data/images/            извлечённые изображения (по папке на документ)
 logs/rag.log            лог
 ```
@@ -154,8 +166,8 @@ result.state       # {"current_topic": {"title": ..., "process_id": ...}} — в
 
 ### Скорость и таймауты
 
-- **Модель эмбеддингов** (~14 с на загрузку) прогревается один раз при старте backend'а:
-  `from agent import warmup; warmup()`. Вручную / проверить: `python main.py warmup`.
+- **Модель эмбеддингов** (~14 с на загрузку) прогревается один раз при старте сервиса agent
+  (lifespan `agent/api.py`): `from agent import warmup; warmup()`. Вручную / проверить: `python main.py warmup`.
 - **Поиск по плану** — `retrieve_many`: эмбеддинги всех запросов считаются одним батчем, все
   SQL-запросы идут через одно соединение (`KnowledgeStore` по-прежнему закрывается в `with`).
   `retrieve(..., vector=...)` позволяет передать уже посчитанный вектор.
@@ -171,18 +183,111 @@ result.state       # {"current_topic": {"title": ..., "process_id": ...}} — в
 
 ## Docker
 
+Три независимых сервиса (см. `docker-compose.yml`):
+
+| Сервис | Кто это | Порты |
+|---|---|---|
+| `database` | PostgreSQL 17 + pgvector; таблицы базы знаний и служебные `telegram_*` | не публикуется |
+| `agent` | RAG-агент как HTTP-сервис (`agent/api.py`): `POST /process`, `GET /health` | не публикуется |
+| `backend` | Telegram-шлюз (FastAPI): webhook → очередь → агент по HTTP → ответы и вложения | `${BACKEND_PORT:-8080}:8000` |
+
+Сети: `internal` (`internal: true`) — `database`, `agent`, `backend` общаются по именам сервисов;
+`outbound` — выход в интернет только для `agent` (DeepSeek API) и `backend` (Telegram Bot API).
+Тома: `consultant_rag_pgdata` (данные БД, не в образе), `agent_for_okna_hf-cache` (веса модели,
+общий с Agent_for_okna), `./Документация для консультанта` и `./data/images` (база знаний, монтируются).
+Образы собираются из контекста корня: `agent/Dockerfile` и `backend/Dockerfile`.
+
+### Запуск
+
 ```bat
-docker compose up -d db
-docker compose run --rm app python main.py init-db
-docker compose run --rm app python main.py index --all
-docker compose run --rm app python main.py search-chunk "запрос" -k 5
+rem 1. один раз: заполнить .env (см. ниже)
+rem 2. собрать и поднять всё
+rem (если раньше БД запускалась локально как контейнер consultant-rag-db — сначала docker rm -f consultant-rag-db,
+rem  том consultant_rag_pgdata при этом сохраняется)
+docker compose up -d --build
 ```
 
-- `db` — `pgvector/pgvector:pg17`, порт хоста `${POSTGRES_PORT:-5435}`, миграции из `migrations/`
-  применяются при первичной инициализации тома (`/docker-entrypoint-initdb.d`).
-- `app` — образ из `Dockerfile` (CPU-torch), получает `POSTGRES_HOST=db`; документация,
-  `data/` и `logs/` монтируются томами, кэш весов — внешний том `agent_for_okna_hf-cache`
-  (общий с проектом Agent_for_okna), поэтому модель не скачивается в образ.
+Проверка: `docker compose ps` — все три сервиса `healthy`; `curl http://localhost:8080/health` → `{"status":"ok"}`.
+
+### Переменные `.env`
+
+- `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` — реквизиты БД (в compose `agent`/`backend`
+  получают `POSTGRES_HOST=database` / `DB_HOST=database`, `POSTGRES_PORT=5432`).
+  Код принимает и `DB_*`, и `POSTGRES_*` (приоритет у `DB_*`).
+- `DEEPSEEK_API` (или `DEEPSEEK_API_KEY`) — ключ LLM.
+- `TELEGRAM_BOT_TOKEN` — токен бота от @BotFather.
+- `TELEGRAM_WEBHOOK_SECRET` — секрет webhook (Telegram присылает его в заголовке
+  `X-Telegram-Bot-Api-Secret-Token`; запросы без верного секрета → 403).
+- `ALLOWED_CHAT_ID` — chat_id разрешённых пользователей (можно несколько через запятую);
+  сообщения от остальных игнорируются.
+- `AGENT_URL=http://agent:8000`, `BACKEND_PORT=8080` — адрес агента во внутренней сети и порт backend'а на хосте.
+- `TELEGRAM_API_BASE` — по умолчанию `https://api.telegram.org` (менять только для локальных тестов/mock).
+- Остальные параметры (эмбеддинги, retrieval, таймауты) — как в `.env.example`.
+
+### Инициализация и обслуживание базы знаний
+
+```bat
+rem миграции (идемпотентно)
+docker compose run --rm agent python main.py init-db
+rem индексация документации (нужна документация и data/images — они смонтированы)
+docker compose run --rm agent python main.py index --all
+rem проверочные запросы
+docker compose run --rm agent python main.py search-chunk "запрос" -k 5
+```
+
+Миграции также применяются автоматически при первичной инициализации пустого тома
+(`./migrations` → `/docker-entrypoint-initdb.d`). Если том уже существует (индексация была раньше),
+данные сохраняются: `docker compose down` / `docker compose restart database` их не удаляют
+(удаление — только `docker compose down -v` или `docker volume rm consultant_rag_pgdata`).
+
+### Telegram: webhook
+
+1. Узнать свой chat_id: написать боту и посмотреть `https://api.telegram.org/bot<TOKEN>/getUpdates`.
+2. Вписать `ALLOWED_CHAT_ID=<chat_id>` в `.env` и пересоздать backend: `docker compose up -d backend`.
+3. Настроить webhook (нужен публичный HTTPS-адрес, который проксирует на `http://<host>:8080`):
+
+```bat
+docker compose run --rm backend python -m backend.app.cli get-me
+docker compose run --rm backend python -m backend.app.cli set-webhook https://<ваш-домен>/telegram/webhook
+docker compose run --rm backend python -m backend.app.cli webhook-info
+```
+
+Webhook принимается на `POST /telegram/webhook`. Локально (без публичного адреса) можно прогнать
+цепочку через mock Telegram API (`TELEGRAM_API_BASE`) или напрямую вызвать агента изнутри сети:
+
+```bat
+docker compose exec backend python -c "import json,urllib.request; req=urllib.request.Request('http://agent:8000/process', data=json.dumps({'message':'Как оформить производство без заказа?','history':[],'state':None}).encode(), headers={'Content-Type':'application/json'}); print(json.load(urllib.request.urlopen(req, timeout=120))['status'])"
+```
+
+### Как обрабатывается сообщение
+
+1. Webhook проверяет секрет, разрешённый `chat_id`, отсекает повторный `update_id`
+   (таблица `telegram_updates`) и кладёт сообщение в `asyncio.Queue` (maxsize 100).
+2. Telegram сразу получает 200 OK; одно сообщение = один фоновый consumer — сообщения обрабатываются
+   строго по очереди (`queue.task_done()`, ошибка одного сообщения не останавливает обработку).
+3. Backend загружает из БД последние 20 сообщений (`telegram_messages`) и state (`telegram_chats`),
+   вызывает агента `POST /process` и валидирует ответ pydantic-моделью `AgentResult`.
+4. История и state сохраняются до отправки вложений; текст → `sendMessage`, вложения → `sendPhoto`
+   (изображения) / `sendDocument` (docx/pdf) по очереди; ошибка одного вложения логируется,
+   остальные всё равно отправляются.
+5. Вложения агента дополнительно проверяются: абсолютный путь, существующий файл, внутри
+   `KNOWLEDGE_BASE_PATH` или `IMAGES_PATH`, допустимое расширение — иначе отклоняется с предупреждением в лог.
+
+История и state живут в PostgreSQL (таблицы `telegram_messages`, `telegram_chats`, `telegram_updates`)
+и не теряются при перезапуске контейнеров; очередь — в памяти процесса (при перезапуске необработанные
+сообщения теряются, но повторный `update_id` не обработается дважды).
+
+### Логи
+
+```bat
+docker compose logs -f            rem все сервисы
+docker compose logs -f backend    rem Telegram-шлюз
+docker compose logs -f agent      rem RAG-агент
+```
+
+Секреты в логи не попадают: URL Telegram Bot API с токеном не логируется, ошибки HTTP-клиентов
+пишутся без текста запроса, `SecretStr` в настройках скрыт.
+
 
 ## Как устроены данные
 

@@ -1,5 +1,14 @@
+# Три сервиса: database (PostgreSQL + pgvector), agent (RAG HTTP API), backend (Telegram-шлюз).
+# Запуск: docker compose up -d --build
+#
+# Сети:
+#   internal (internal: true) — без выхода в интернет: database, agent, backend общаются по именам сервисов;
+#   outbound — выход в интернет только для agent (DeepSeek API) и backend (Telegram Bot API).
+# Database и agent не публикуют порты на хост.
+name: consultant_rag
+
 services:
-  db:
+  database:
     image: pgvector/pgvector:pg17
     container_name: consultant-rag-db
     restart: unless-stopped
@@ -7,38 +16,86 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-consultant_rag}
       POSTGRES_USER: ${POSTGRES_USER:-consultant}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-consultant}
-    ports:
-      - "${POSTGRES_PORT:-5435}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      # Миграции из репозитория применяются при первичной инициализации БД.
+      # Миграции применяются только при первичной инициализации пустого тома.
       - ./migrations:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-consultant} -d ${POSTGRES_DB:-consultant_rag}"]
       interval: 5s
       timeout: 3s
-      retries: 10
+      retries: 20
+    networks: [internal]
 
-  app:
-    build: .
-    container_name: consultant-rag-app
-    depends_on:
-      db:
-        condition: service_healthy
+  agent:
+    build:
+      context: .
+      dockerfile: agent/Dockerfile
+    container_name: consultant-rag-agent
+    restart: unless-stopped
     env_file: .env
     environment:
-      POSTGRES_HOST: db
+      POSTGRES_HOST: database
       POSTGRES_PORT: 5432
+      HF_HOME: /app/.cache/huggingface
+    depends_on:
+      database:
+        condition: service_healthy
     volumes:
       - ./Документация для консультанта:/app/Документация для консультанта:ro
-      - ./data:/app/data
+      - ./data/images:/app/data/images
       - ./logs:/app/logs
       # Веса модели эмбеддингов не запекаются в образ: кэш HuggingFace общий с Agent_for_okna.
       - hf-cache:/app/.cache/huggingface
-    command: ["python", "main.py", "init-db"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      # прогрев модели эмбеддингов (~10 с на CPU) + ожидание БД
+      start_period: 90s
+    networks: [internal, outbound]
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: consultant-rag-backend
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DB_HOST: database
+      DB_PORT: 5432
+      AGENT_URL: http://agent:8000
+      KNOWLEDGE_BASE_PATH: /app/Документация для консультанта
+      IMAGES_PATH: /app/data/images
+    depends_on:
+      database:
+        condition: service_healthy
+      agent:
+        condition: service_healthy
+    volumes:
+      # только чтение: backend отправляет найденные документы и изображения, но ничего не пишет
+      - ./Документация для консультанта:/app/Документация для консультанта:ro
+      - ./data/images:/app/data/images:ro
+    ports:
+      - "${BACKEND_PORT:-8080}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks: [internal, outbound]
+
+networks:
+  internal:
+    internal: true
+  outbound: {}
 
 volumes:
   pgdata:
+    # существующий том с проиндексированной базой знаний (сохранён между перезапусками)
+    name: consultant_rag_pgdata
   hf-cache:
     external: true
     name: agent_for_okna_hf-cache

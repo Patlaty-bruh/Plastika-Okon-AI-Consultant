@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -18,16 +19,22 @@ class Settings(BaseSettings):
         env_file=PROJECT_ROOT / ".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        populate_by_name=True,
     )
 
-    postgres_host: str = "localhost"
-    postgres_port: int = 5435
-    postgres_db: str = "consultant_rag"
-    postgres_user: str = "consultant"
-    postgres_password: str = "consultant"
+    # Поддерживаются оба имени переменных: DB_* (docker-compose) и POSTGRES_* (локальный .env)
+    postgres_host: str = Field("localhost", validation_alias=AliasChoices("DB_HOST", "POSTGRES_HOST"))
+    postgres_port: int = Field(5435, validation_alias=AliasChoices("DB_PORT", "POSTGRES_PORT"))
+    postgres_db: str = Field("consultant_rag", validation_alias=AliasChoices("DB_NAME", "POSTGRES_DB"))
+    postgres_user: str = Field("consultant", validation_alias=AliasChoices("DB_USER", "POSTGRES_USER"))
+    postgres_password: str = Field("consultant", validation_alias=AliasChoices("DB_PASSWORD", "POSTGRES_PASSWORD"))
     # Таймауты БД: подключение (сек) и выполнение одного запроса (мс).
-    postgres_connect_timeout: int = 5
-    postgres_statement_timeout_ms: int = 10000
+    postgres_connect_timeout: int = Field(
+        5, validation_alias=AliasChoices("DB_CONNECT_TIMEOUT", "POSTGRES_CONNECT_TIMEOUT")
+    )
+    postgres_statement_timeout_ms: int = Field(
+        10000, validation_alias=AliasChoices("DB_STATEMENT_TIMEOUT_MS", "POSTGRES_STATEMENT_TIMEOUT_MS")
+    )
 
     # Кэш списка процессов в памяти процесса (сек); 0 — без кэша.
     catalog_ttl_seconds: float = 300.0

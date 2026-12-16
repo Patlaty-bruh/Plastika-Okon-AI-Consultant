@@ -1,0 +1,77 @@
+"""FastAPI-приложение Backend-сервиса: Telegram webhook → очередь → RAG-агент → ответы."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from backend.app.api.routes import build_router
+from backend.app.config import BackendSettings
+from backend.app.database.dialog import DialogStore, wait_for_database
+from backend.app.services.agent_client import AgentClient
+from backend.app.services.telegram import TelegramClient
+from backend.app.services.worker import MessageWorker
+
+log = logging.getLogger("backend.main")
+
+NOISY_LOGGERS = ("httpx", "httpcore", "urllib3")
+
+
+def setup_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+    )
+    for noisy in NOISY_LOGGERS:
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+def create_app(
+    settings: BackendSettings | None = None,
+    *,
+    store: DialogStore | None = None,
+    telegram: TelegramClient | None = None,
+    agent: AgentClient | None = None,
+) -> FastAPI:
+    """Собрать приложение; зависимости можно подменить в тестах."""
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app_settings = settings or BackendSettings()
+        setup_logging(app_settings.log_level)
+        db = store
+        if db is None:
+            await asyncio.to_thread(wait_for_database, app_settings)
+            db = DialogStore(app_settings)
+        init_schema = getattr(db, "init_schema", None)
+        if callable(init_schema):
+            await asyncio.to_thread(init_schema)
+        tg = telegram or TelegramClient(app_settings)
+        ag = agent or AgentClient(app_settings)
+        worker = MessageWorker(app_settings, agent=ag, telegram=tg, store=db)
+        worker.start()
+        app.state.settings = app_settings
+        app.state.store = db
+        app.state.worker = worker
+        log.info(
+            "Backend запущен: очередь maxsize=%d, разрешённые chat_id: %s",
+            app_settings.queue_maxsize, sorted(app_settings.allowed_chat_ids) or "—",
+        )
+        try:
+            yield
+        finally:
+            await worker.stop()
+            for client in (ag, tg):
+                close = getattr(client, "aclose", None)
+                if callable(close):
+                    await close()
+
+    app = FastAPI(title="Telegram backend для RAG-агента по документации 1С", lifespan=lifespan)
+    app.include_router(build_router())
+    return app
+
+
+app = create_app()

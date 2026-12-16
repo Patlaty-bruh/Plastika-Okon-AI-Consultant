@@ -1,0 +1,84 @@
+"""Клиент Telegram Bot API (httpx, без SDK): sendMessage / sendPhoto / sendDocument.
+
+URL запросов содержит токен бота — в логи попадают только имена методов и описания ошибок.
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from backend.app.config import BackendSettings
+
+log = logging.getLogger(__name__)
+
+MESSAGE_LIMIT = 4096
+CAPTION_LIMIT = 1024
+
+
+class TelegramError(RuntimeError):
+    """Ошибка Telegram Bot API или сети."""
+
+
+class TelegramClient:
+    def __init__(self, settings: BackendSettings, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self._client = httpx.AsyncClient(
+            base_url=f"{settings.telegram_api_base.rstrip('/')}/bot{settings.bot_token}",
+            timeout=settings.telegram_timeout_seconds,
+            transport=transport,
+        )
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def _call(self, method: str, *, data: dict[str, str] | None = None,
+                    files: dict[str, tuple[str, bytes]] | None = None) -> Any:
+        try:
+            response = await self._client.post(f"/{method}", data=data, files=files)
+        except httpx.HTTPError as exc:
+            # сообщение исключения httpx может содержать URL с токеном — не пробрасываем его текст
+            raise TelegramError(f"Telegram {method}: сеть недоступна ({type(exc).__name__})") from None
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {}
+        if response.status_code != 200 or not payload.get("ok", False):
+            description = str(payload.get("description") or f"HTTP {response.status_code}")
+            raise TelegramError(f"Telegram {method}: {description}")
+        return payload.get("result")
+
+    async def send_message(self, chat_id: int, text: str) -> None:
+        await self._call("sendMessage", data={"chat_id": str(chat_id), "text": text[:MESSAGE_LIMIT]})
+
+    async def send_photo(self, chat_id: int, file_path: Path, caption: str | None = None) -> None:
+        data = {"chat_id": str(chat_id)}
+        if caption:
+            data["caption"] = caption[:CAPTION_LIMIT]
+        payload = file_path.read_bytes()
+        await self._call("sendPhoto", data=data, files={"photo": (file_path.name, payload)})
+
+    async def send_document(self, chat_id: int, file_path: Path, caption: str | None = None) -> None:
+        data = {"chat_id": str(chat_id)}
+        if caption:
+            data["caption"] = caption[:CAPTION_LIMIT]
+        payload = file_path.read_bytes()
+        await self._call("sendDocument", data=data, files={"document": (file_path.name, payload)})
+
+    # --- служебные методы (CLI) ---
+    async def get_me(self) -> dict[str, Any]:
+        return await self._call("getMe") or {}
+
+    async def set_webhook(self, url: str, secret: str | None) -> dict[str, Any]:
+        data = {"url": url, "allowed_updates": '["message"]'}
+        if secret:
+            data["secret_token"] = secret
+        return await self._call("setWebhook", data=data) or {}
+
+    async def delete_webhook(self) -> dict[str, Any]:
+        return await self._call("deleteWebhook") or {}
+
+    async def get_webhook_info(self) -> dict[str, Any]:
+        return await self._call("getWebhookInfo") or {}
