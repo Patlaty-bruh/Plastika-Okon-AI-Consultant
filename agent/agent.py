@@ -7,7 +7,7 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
-from agent import tracing
+from agent import metrics, tracing
 from agent.analyzer import build_search_plan
 from agent.catalog import ProcessCatalog, get_process_catalog
 from agent.config import AgentSettings
@@ -19,7 +19,7 @@ from agent.executor import (
 )
 from agent.llm import DeepSeekLLM
 from agent.response_generator import generate_answer, generate_smalltalk_answer
-from agent.schemas import AgentResult, AgentState, CurrentTopic, Message
+from agent.schemas import AgentMetrics, AgentResult, AgentState, CurrentTopic, Message
 from agent.state import apply_plan_to_state, normalize_history, normalize_state
 from rag1c.config import Settings
 from rag1c.embeddings import warmup_embeddings
@@ -100,17 +100,33 @@ class DocAgent:
             # досылаем трассу сразу после ответа, чтобы она сразу появилась в Opik
             flush=True,
         ) as trace_node:
-            try:
-                async with asyncio.timeout(timeout):
-                    result = await self._process_message(message, history, state)
-            except TimeoutError:
-                log.error("Обработка сообщения превысила лимит %s с", timeout)
-                result = AgentResult(
-                    status="not_found",
-                    message=DEFAULT_TIMEOUT_MESSAGE,
-                    state=normalize_state(state),
+            with metrics.collect_metrics() as collector:
+                timed_out = False
+                try:
+                    async with asyncio.timeout(timeout):
+                        result = await self._process_message(message, history, state)
+                except TimeoutError:
+                    log.error("Обработка сообщения превысила лимит %s с", timeout)
+                    result = AgentResult(
+                        status="not_found",
+                        message=DEFAULT_TIMEOUT_MESSAGE,
+                        state=normalize_state(state),
+                    )
+                    timed_out = True
+                    trace_node.update(metadata={"timeout": True, "timeout_seconds": timeout})
+                result.metrics = AgentMetrics(
+                    model=self._agent_settings.llm_model,
+                    llm_calls=collector.llm_calls,
+                    llm_sec=round(collector.llm_sec, 4),
+                    database_sec=round(collector.database_sec, 4),
+                    tokens_in=collector.tokens_in,
+                    tokens_out=collector.tokens_out,
+                    chunks_found=collector.chunks_found,
+                    steps_found=collector.steps_found,
+                    processes_found=collector.processes_found,
+                    opik_trace_id=tracing.current_trace_id(),
+                    timed_out=timed_out,
                 )
-                trace_node.update(metadata={"timeout": True, "timeout_seconds": timeout})
             trace_node.update(output=result.to_dict())
             return result
 
@@ -162,7 +178,7 @@ class DocAgent:
 
         # Шаг 4: поиск по документации. Если в рамках выбранного процесса ничего не нашлось,
         # повторяем поиск по всей документации: тема могла быть определена неверно.
-        execution = await execute_plan(plan, settings=self._settings, retrieval=self._retrieval)
+        execution = await self._execute(plan)
         fallback_topic: CurrentTopic | None = None
         if execution.status != "success" and plan.process_id is not None:
             log.info(
@@ -175,7 +191,7 @@ class DocAgent:
                 input={"process_id": plan.process_id, "queries": list(plan.queries)},
                 metadata={"reason": f"scoped search: {execution.status}"},
             ) as fallback_node:
-                execution = await execute_plan(global_plan, settings=self._settings, retrieval=self._retrieval)
+                execution = await self._execute(global_plan)
                 fallback_node.update(
                     output={"status": execution.status, "processes": len(execution.processes)}
                 )
@@ -213,6 +229,14 @@ class DocAgent:
             attachments=attachments,
             state=new_state,
         )
+
+    async def _execute(self, plan: Any) -> Any:
+        """Выполнить поиск по плану и записать время БД и количество найденного в метрики."""
+        with metrics.timer() as measured:
+            execution = await execute_plan(plan, settings=self._settings, retrieval=self._retrieval)
+        metrics.add_database_time(measured.elapsed)
+        metrics.set_found(len(execution.chunks), len(execution.steps), len(execution.processes))
+        return execution
 
 
 def _history_for_trace(history: Sequence["Message | dict[str, Any]"] | None) -> list[dict[str, Any]]:

@@ -146,6 +146,21 @@ def current_span_name() -> str | None:
     return getattr(data, "name", None) if data is not None else None
 
 
+def current_trace_id() -> str | None:
+    """ID текущей Opik-трассы (или None, если трассировка выключена)."""
+    if not _enabled:
+        return None
+    try:
+        import opik
+
+        data = opik.opik_context.get_current_trace_data()
+        trace_id = getattr(data, "id", None)
+        return str(trace_id) if trace_id else None
+    except Exception as exc:  # noqa: BLE001 — трассировка не должна ломать агента
+        log.debug("Opik: не удалось получить trace_id: %s", exc)
+        return None
+
+
 @contextmanager
 def _managed(factory: Callable[[], Any], name: str) -> Iterator[SpanHandle]:
     """Открыть контекст Opik; при любой ошибке трассировки вернуть пустую обёртку."""

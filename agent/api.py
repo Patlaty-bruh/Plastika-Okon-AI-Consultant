@@ -11,7 +11,7 @@ import logging
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from agent import tracing
@@ -79,6 +79,7 @@ def build_app(agent: DocAgent | None = None, settings: Settings | None = None) -
             app.state.agent = DocAgent(app_settings)
         else:
             app.state.agent = agent
+        app.state.settings = app_settings
         log.info("Агент готов принимать запросы")
         try:
             yield
@@ -92,7 +93,10 @@ def build_app(agent: DocAgent | None = None, settings: Settings | None = None) -
         return {"status": "ok"}
 
     @app.post("/process", response_model=AgentResult)
-    async def process(request: ProcessRequest) -> AgentResult:
+    async def process(request: ProcessRequest, x_api_key: str | None = Header(default=None)) -> AgentResult:
+        expected = getattr(app.state.settings, "admin_api_key_value", None)
+        if expected and x_api_key != expected:
+            raise HTTPException(status_code=401, detail="Неверный или отсутствующий API Key")
         doc_agent: DocAgent = app.state.agent
         try:
             return await doc_agent.process_message(

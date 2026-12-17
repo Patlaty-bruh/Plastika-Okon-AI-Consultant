@@ -34,6 +34,17 @@ class AgentSettings(BaseSettings):
     llm_max_retries: int = 1
     # Общий лимит времени агента на обработку одного сообщения, сек (AGENT_MESSAGE_TIMEOUT_SECONDS)
     message_timeout_seconds: float = Field(60.0, validation_alias="AGENT_MESSAGE_TIMEOUT_SECONDS")
+    # Ключ к HTTP API агента (X-API-Key, AGENT_ADMIN_API_KEY); пусто — авторизация выключена
+    admin_api_key: SecretStr | None = Field(
+        None, validation_alias=AliasChoices("AGENT_ADMIN_API_KEY")
+    )
+
+    @property
+    def admin_api_key_value(self) -> str | None:
+        if self.admin_api_key is None:
+            return None
+        value = self.admin_api_key.get_secret_value().strip()
+        return value or None
 
     # сколько последних сообщений истории учитывать
     history_limit: int = 20

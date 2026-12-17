@@ -8,9 +8,12 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from backend.app.api.admin import build_admin_router
 from backend.app.api.routes import build_router
 from backend.app.config import BackendSettings
+from backend.app.database.admin_store import AdminStore
 from backend.app.database.dialog import DialogStore, wait_for_database
+from backend.app.services.admin_service import AdminService
 from backend.app.services.agent_client import AgentClient
 from backend.app.services.polling import TelegramPoller
 from backend.app.services.telegram import TelegramClient
@@ -36,6 +39,7 @@ def create_app(
     store: DialogStore | None = None,
     telegram: TelegramClient | None = None,
     agent: AgentClient | None = None,
+    admin_store: AdminStore | None = None,
 ) -> FastAPI:
     """Собрать приложение; зависимости можно подменить в тестах."""
 
@@ -50,22 +54,40 @@ def create_app(
         init_schema = getattr(db, "init_schema", None)
         if callable(init_schema):
             await asyncio.to_thread(init_schema)
+        admin_db = admin_store
+        if admin_db is None and store is None:
+            admin_db = AdminStore(app_settings)
+        if admin_db is not None:
+            await asyncio.to_thread(admin_db.init_schema)
+            added = await asyncio.to_thread(
+                admin_db.sync_env_users, sorted(app_settings.allowed_chat_ids)
+            )
+            if added:
+                log.info("В таблицу пользователей добавлено из ALLOWED_CHAT_ID: %d", added)
         tg = telegram or TelegramClient(app_settings)
         ag = agent or AgentClient(app_settings)
-        worker = MessageWorker(app_settings, agent=ag, telegram=tg, store=db)
+        worker = MessageWorker(app_settings, agent=ag, telegram=tg, store=db, admin_store=admin_db)
         worker.start()
         poller: TelegramPoller | None = None
         if app_settings.telegram_polling_enabled:
-            poller = TelegramPoller(app_settings, telegram=tg, store=db, worker=worker)
+            poller = TelegramPoller(
+                app_settings, telegram=tg, store=db, worker=worker, admin_store=admin_db
+            )
             poller.start()
+        admin_service = AdminService(app_settings, admin_store=admin_db, worker=worker, agent_client=ag)
+
         app.state.settings = app_settings
         app.state.store = db
+        app.state.admin_store = admin_db
         app.state.worker = worker
         app.state.poller = poller
+        app.state.admin_service = admin_service
         log.info(
-            "Backend запущен: long polling=%s, очередь maxsize=%d, разрешённые chat_id: %s",
+            "Backend запущен: long polling=%s, очередь maxsize=%d, разрешённые chat_id: %s, "
+            "административный API: %s",
             app_settings.telegram_polling_enabled, app_settings.queue_maxsize,
             sorted(app_settings.allowed_chat_ids) or "—",
+            "включён" if app_settings.admin_key else "ВЫКЛЮЧЕН (нет ADMIN_API_KEY)",
         )
         try:
             yield
@@ -81,6 +103,7 @@ def create_app(
 
     app = FastAPI(title="Telegram backend для RAG-агента по документации 1С", lifespan=lifespan)
     app.include_router(build_router())
+    app.include_router(build_admin_router())
     return app
 
 

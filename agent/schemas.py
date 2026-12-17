@@ -105,6 +105,22 @@ class Attachment(BaseModel):
     description: str | None = None
 
 
+class AgentMetrics(BaseModel):
+    """Метрики обработки сообщения: LLM, поиск по БД, токены, ссылка на трассу Opik."""
+
+    model: str | None = None
+    llm_calls: int = 0
+    llm_sec: float = 0.0
+    database_sec: float = 0.0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    chunks_found: int | None = None
+    steps_found: int | None = None
+    processes_found: int | None = None
+    opik_trace_id: str | None = None
+    timed_out: bool = False
+
+
 class AgentResult(BaseModel):
     """Результат обработки сообщения пользователя."""
 
@@ -112,6 +128,7 @@ class AgentResult(BaseModel):
     message: str
     attachments: list[Attachment] = Field(default_factory=list)
     state: AgentState = Field(default_factory=AgentState)
+    metrics: AgentMetrics | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump()

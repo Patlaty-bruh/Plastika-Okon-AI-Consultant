@@ -7,12 +7,13 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Protocol
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
-from agent import tracing
+from agent import metrics, tracing
 from agent.config import AgentSettings
 from agent.errors import AgentLLMError
 
@@ -59,16 +60,20 @@ class DeepSeekLLM:
             metadata={"model": self._model_name, "json_mode": json_mode},
             model=self._model_name,
         ) as node:
+            started = time.perf_counter()
             try:
                 response = await client.ainvoke(messages)
             except Exception as exc:  # noqa: BLE001 — любая ошибка транспорта = AgentLLMError
                 log.exception("Ошибка вызова LLM %s", self._model_name)
                 raise AgentLLMError(f"Ошибка вызова LLM {self._model_name}: {exc}") from exc
+            duration = time.perf_counter() - started
 
             text = _extract_text(response.content).strip()
             if not text:
                 raise AgentLLMError(f"LLM {self._model_name} вернула пустой ответ")
-            node.update(output={"response": text}, usage=_usage_dict(response))
+            usage = _usage_dict(response)
+            metrics.record_llm_call(duration, usage)
+            node.update(output={"response": text}, usage=usage)
             return text
 
 

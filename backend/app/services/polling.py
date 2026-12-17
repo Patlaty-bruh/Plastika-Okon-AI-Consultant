@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+import uuid
 from typing import Any
 
 from backend.app.config import BackendSettings
+from backend.app.database.admin_store import AdminStore
 from backend.app.database.dialog import DialogStore
+from backend.app.services.requests import RequestRecord, make_stage, utcnow
 from backend.app.services.telegram import TelegramClient, TelegramError
 from backend.app.services.worker import IncomingMessage, MessageWorker
 
@@ -30,11 +34,13 @@ class TelegramPoller:
         telegram: TelegramClient,
         store: DialogStore,
         worker: MessageWorker,
+        admin_store: AdminStore | None = None,
     ) -> None:
         self._settings = settings
         self._telegram = telegram
         self._store = store
         self._worker = worker
+        self._admin_store = admin_store
         self.offset: int | None = None
         self._task: asyncio.Task | None = None
 
@@ -98,6 +104,21 @@ class TelegramPoller:
             return
         log.info("Long polling: удалён активный webhook %s", url)
 
+    async def _is_allowed(self, chat_id: int, user_id: int | None) -> bool:
+        """Доступ: таблица пользователей (админка) + список ALLOWED_CHAT_ID из .env."""
+        env_allowed = self._settings.allowed_chat_ids
+        verdict: bool | None = None
+        if self._admin_store is not None:
+            try:
+                verdict = await asyncio.to_thread(
+                    self._admin_store.is_allowed, [chat_id, user_id]
+                )
+            except Exception:  # noqa: BLE001 — сбой таблицы не должен ломать фильтр .env
+                log.exception("Не удалось проверить доступ по таблице пользователей")
+        if verdict is not None:
+            return verdict
+        return chat_id in env_allowed or user_id in env_allowed
+
     async def _handle_update(self, update: dict[str, Any]) -> None:
         update_id = update.get("update_id")
         message = update.get("message")
@@ -109,10 +130,11 @@ class TelegramPoller:
         if not isinstance(chat_id, int):
             log.warning("Polling: обновление %s без chat.id пропущено", update_id)
             return
+        received_at = utcnow()
+        start_mono = time.monotonic()
         sender = message.get("from") if isinstance(message.get("from"), dict) else {}
-        user_id = sender.get("id")
-        allowed = self._settings.allowed_chat_ids
-        if chat_id not in allowed and user_id not in allowed:
+        user_id = sender.get("id") if isinstance(sender.get("id"), int) else None
+        if not await self._is_allowed(chat_id, user_id):
             log.warning(
                 "Polling отклонён: chat_id=%s user_id=%s отсутствуют в ALLOWED_CHAT_ID", chat_id, user_id
             )
@@ -127,12 +149,72 @@ class TelegramPoller:
             log.info("Polling: не-текстовое сообщение (update_id=%s)", update_id)
             await self._reply(chat_id, UNSUPPORTED_REPLY)
             return
-        queued = self._worker.enqueue(IncomingMessage(update_id=update_id, chat_id=chat_id, text=text))
-        if not queued:
+
+        user_name, username = _sender_info(sender, user_id)
+        if self._admin_store is not None and user_id is not None:
+            try:
+                await asyncio.to_thread(self._admin_store.touch_user, user_id, user_name, username)
+            except Exception:  # noqa: BLE001 — сбой таблицы не должен мешать ответу
+                log.exception("Не удалось обновить пользователя %s", user_id)
+
+        record = RequestRecord(
+            request_id=f"req_{uuid.uuid4().hex[:12]}",
+            chat_id=chat_id,
+            user_id=user_id,
+            user_name=user_name,
+            username=username,
+            message=text,
+            received_at=received_at,
+        )
+        record.stages.append(
+            make_stage("telegram_update", "Сообщение получено", time.monotonic() - start_mono,
+                       started_at=received_at, finished_at=utcnow())
+        )
+        record.queued_at = utcnow()
+        queued = self._worker.enqueue(
+            IncomingMessage(
+                update_id=update_id,
+                chat_id=chat_id,
+                text=text,
+                user_id=user_id,
+                record=record,
+                queued_mono=time.monotonic(),
+            )
+        )
+        if queued:
+            record.stages.append(
+                make_stage("backend", "Проверка доступа · request_id создан",
+                           time.monotonic() - start_mono, started_at=received_at,
+                           finished_at=utcnow())
+            )
+        else:
             log.error("Polling: сообщение update_id=%s не принято (очередь переполнена)", update_id)
+            record.stages.append(
+                make_stage("backend", "Очередь переполнена", time.monotonic() - start_mono,
+                           status="error", error="Очередь переполнена",
+                           started_at=received_at, finished_at=utcnow())
+            )
+            if self._admin_store is not None:
+                record.status = "error"
+                record.error = "Очередь переполнена"
+                record.finished_at = utcnow()
+                record.duration_sec = (record.finished_at - received_at).total_seconds()
+                try:
+                    await asyncio.to_thread(self._admin_store.save_request, record.to_row())
+                except Exception:  # noqa: BLE001
+                    log.exception("Не удалось сохранить запрос %s в журнал", record.request_id)
 
     async def _reply(self, chat_id: int, text: str) -> None:
         try:
             await self._telegram.send_message(chat_id, text)
         except TelegramError as exc:
             log.error("Не удалось ответить в chat_id=%s: %s", chat_id, exc)
+
+
+def _sender_info(sender: dict[str, Any], user_id: int | None) -> tuple[str, str]:
+    parts = [str(sender.get("first_name") or "").strip(), str(sender.get("last_name") or "").strip()]
+    name = " ".join(part for part in parts if part).strip()
+    username = str(sender.get("username") or "").strip().lstrip("@")
+    if not name:
+        name = f"Пользователь {user_id}" if user_id is not None else "Пользователь Telegram"
+    return name, username

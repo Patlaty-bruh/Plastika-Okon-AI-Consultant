@@ -91,6 +91,9 @@ services:
       interval: 10s
       timeout: 5s
       retries: 6
+    # только loopback: административный API Backend бота для Backend админ-панели (X-API-Key)
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     networks: [internal, outbound]
 
 networks:

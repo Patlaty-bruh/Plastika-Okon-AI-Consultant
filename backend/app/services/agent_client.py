@@ -24,6 +24,9 @@ class AgentClient:
             timeout=settings.agent_timeout_seconds,
             transport=transport,
         )
+        self._headers: dict[str, str] = {}
+        if settings.agent_api_key_value:
+            self._headers["X-API-Key"] = settings.agent_api_key_value
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -36,7 +39,7 @@ class AgentClient:
             "state": state or None,
         }
         try:
-            response = await self._client.post("/process", json=payload)
+            response = await self._client.post("/process", json=payload, headers=self._headers)
         except httpx.HTTPError as exc:
             raise AgentClientError(f"Агент недоступен: {type(exc).__name__}") from exc
         if response.status_code != 200:

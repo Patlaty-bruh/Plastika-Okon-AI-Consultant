@@ -60,7 +60,44 @@ class BackendSettings(BaseSettings):
     queue_maxsize: int = 100
     history_limit: int = 20
 
+    # --- Административный API (его использует Backend админ-панели) ---
+    # Ключ передаётся в заголовке X-API-Key; пусто — админ-API выключен
+    admin_api_key: SecretStr | None = None
+    admin_timezone: str = "Europe/Moscow"
+    # Тарифы DeepSeek для оценки стоимости LLM (USD за 1 млн токенов)
+    llm_price_input_per_m: float = 0.27
+    llm_price_output_per_m: float = 1.10
+    # Ключ к внутреннему API RAG-агента (AGENT_ADMIN_API_KEY), если он включён
+    agent_api_key: SecretStr | None = None
+    # Opik: статус сервиса и ссылка на трассировку
+    opik_api_key: SecretStr | None = None
+    opik_project_name: str = "consultant-rag"
+    opik_api_url: str = "https://www.comet.com/opik/api"
+    opik_workspace: str = "default"
+    opik_ui_url_template: str = "https://www.comet.com/opik/projects/{project}/traces/{trace_id}"
+
     log_level: str = "INFO"
+
+    @property
+    def agent_api_key_value(self) -> str | None:
+        if self.agent_api_key is None:
+            return None
+        value = self.agent_api_key.get_secret_value().strip()
+        return value or None
+
+    @property
+    def opik_key_value(self) -> str | None:
+        if self.opik_api_key is None:
+            return None
+        value = self.opik_api_key.get_secret_value().strip()
+        return value or None
+
+    @property
+    def admin_key(self) -> str | None:
+        if self.admin_api_key is None:
+            return None
+        value = self.admin_api_key.get_secret_value().strip()
+        return value or None
 
     @property
     def bot_token(self) -> str:
