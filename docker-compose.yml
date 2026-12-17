@@ -1,0 +1,18 @@
+services:
+  admin:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: consultant-admin-panel
+    ports:
+      # Наружу только loopback: админ-панель не должна попадать в открытый интернет.
+      - "127.0.0.1:${ADMIN_PORT:-8081}:80"
+    environment:
+      ADMIN_API_MODE: ${ADMIN_API_MODE:-mock}
+      ADMIN_API_URL: ${ADMIN_API_URL:-http://host.docker.internal}
+      ADMIN_API_PORT: ${ADMIN_API_PORT:-8000}
+      ADMIN_MOCK_DELAY_MS: ${ADMIN_MOCK_DELAY_MS:-450}
+      ADMIN_MOCK_FORCE_ERROR: ${ADMIN_MOCK_FORCE_ERROR:-false}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
