@@ -113,14 +113,21 @@ class AdminStore:
         return any(status == "active" for (status,) in rows)
 
     def touch_user(self, telegram_id: int, name: str, username: str) -> None:
-        """Обновить имя/username и время активности; нового пользователя создаёт активным."""
+        """Отметить активность; нового пользователя создаёт активным.
+
+        Имя и username из Telegram подтягиваются только для пользователей,
+        которых админ не редактировал вручную (`source = 'admin'`): ручные
+        правки из админ-панели не должны затираться данными профиля Telegram.
+        """
         with self._connect() as conn:
             conn.execute(
                 "INSERT INTO telegram_users (telegram_id, name, username, status, source, last_activity_at) "
                 "VALUES (%s, %s, %s, 'active', 'env', now()) "
                 "ON CONFLICT (telegram_id) DO UPDATE SET "
-                "  name = COALESCE(NULLIF(EXCLUDED.name, ''), telegram_users.name), "
-                "  username = COALESCE(NULLIF(EXCLUDED.username, ''), telegram_users.username), "
+                "  name = CASE WHEN telegram_users.source = 'admin' THEN telegram_users.name "
+                "              ELSE COALESCE(NULLIF(EXCLUDED.name, ''), telegram_users.name) END, "
+                "  username = CASE WHEN telegram_users.source = 'admin' THEN telegram_users.username "
+                "                  ELSE COALESCE(NULLIF(EXCLUDED.username, ''), telegram_users.username) END, "
                 "  last_activity_at = now()",
                 (telegram_id, name or "", username or ""),
             )
@@ -138,10 +145,14 @@ class AdminStore:
         return self.get_user(telegram_id) or {}
 
     def update_user(self, telegram_id: int, name: str = "", username: str = "") -> dict[str, Any] | None:
-        """Обновить имя и username пользователя; None — пользователь не найден."""
+        """Обновить имя и username пользователя; None — пользователь не найден.
+
+        `source = 'admin'` помечает профиль как отредактированный вручную,
+        чтобы последующие сообщения не перезаписывали его данными Telegram.
+        """
         with self._connect() as conn:
             row = conn.execute(
-                "UPDATE telegram_users SET name = %s, username = %s "
+                "UPDATE telegram_users SET name = %s, username = %s, source = 'admin' "
                 "WHERE telegram_id = %s RETURNING telegram_id",
                 (name, username, telegram_id),
             ).fetchone()
@@ -244,28 +255,32 @@ class AdminStore:
         params: list[Any] = []
         text = search.strip()
         if text:
-            where.append("(request_id ILIKE %s OR message ILIKE %s)")
+            where.append("(r.request_id ILIKE %s OR r.message ILIKE %s)")
             params += [f"%{text}%", f"%{text}%"]
         if status:
-            where.append("status = %s")
+            where.append("r.status = %s")
             params.append(status)
         if date_from is not None:
-            where.append("received_at >= %s")
+            where.append("r.received_at >= %s")
             params.append(date_from)
         if date_to is not None:
-            where.append("received_at < %s")
+            where.append("r.received_at < %s")
             params.append(date_to)
         if user_id is not None:
-            where.append("user_id = %s")
+            where.append("r.user_id = %s")
             params.append(user_id)
         where_sql = (" WHERE " + " AND ".join(where)) if where else ""
         with self._connect() as conn:
             total = conn.execute(
-                "SELECT count(*) FROM request_log" + where_sql, params
+                "SELECT count(*) FROM request_log r" + where_sql, params
             ).fetchone()[0]
             cur = conn.execute(
-                "SELECT * FROM request_log" + where_sql +
-                " ORDER BY received_at DESC, request_id DESC LIMIT %s OFFSET %s",
+                "SELECT r.*, "
+                "  CASE WHEN u.telegram_id IS NOT NULL THEN u.name ELSE r.user_name END AS user_name, "
+                "  CASE WHEN u.telegram_id IS NOT NULL THEN u.username ELSE r.username END AS username "
+                "FROM request_log r LEFT JOIN telegram_users u ON u.telegram_id = r.user_id"
+                + where_sql +
+                " ORDER BY r.received_at DESC, r.request_id DESC LIMIT %s OFFSET %s",
                 [*params, limit, offset],
             )
             items = _rows_to_dicts(cur)
@@ -298,7 +313,14 @@ class AdminStore:
 
     def get_request(self, request_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
-            cur = conn.execute("SELECT * FROM request_log WHERE request_id = %s", (request_id,))
+            cur = conn.execute(
+                "SELECT r.*, "
+                "  CASE WHEN u.telegram_id IS NOT NULL THEN u.name ELSE r.user_name END AS user_name, "
+                "  CASE WHEN u.telegram_id IS NOT NULL THEN u.username ELSE r.username END AS username "
+                "FROM request_log r LEFT JOIN telegram_users u ON u.telegram_id = r.user_id "
+                "WHERE r.request_id = %s",
+                (request_id,),
+            )
             rows = _rows_to_dicts(cur)
         return rows[0] if rows else None
 
