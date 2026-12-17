@@ -4,11 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
+import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from agent.schemas import AgentResult, Attachment, Message
+from agent.schemas import (
+    AgentResult,
+    Attachment,
+    ClarificationContext,
+    ImageBlock,
+    Message,
+    TextBlock,
+    TopicOption,
+)
 from backend.app.config import BackendSettings
 from backend.app.database.admin_store import AdminStore
 from backend.app.database.dialog import DialogStore
@@ -24,7 +35,7 @@ ERROR_REPLY = "Не удалось обработать сообщение. По
 
 @dataclass(slots=True)
 class IncomingMessage:
-    """Сообщение из Telegram-обновления, поставленное в очередь."""
+    """Сообщение из Telegram-обновления (или выбранная тема кнопкой), поставленное в очередь."""
 
     update_id: int
     chat_id: int
@@ -32,6 +43,132 @@ class IncomingMessage:
     user_id: int | None = None
     record: RequestRecord | None = None
     queued_mono: float | None = None
+    chat_type: str = "private"
+    selected_topic: dict[str, Any] | None = None
+    from_callback: bool = False
+
+
+class BlockSender:
+    """Последовательная отправка блоков ответа: черновик текста (стриминг) → финал → картинка."""
+
+    def __init__(
+        self,
+        settings: BackendSettings,
+        telegram: TelegramClient,
+        chat_id: int,
+        chat_type: str,
+    ) -> None:
+        self._settings = settings
+        self._telegram = telegram
+        self._chat_id = chat_id
+        self._drafts_enabled = bool(
+            settings.telegram_stream_enabled and chat_type == "private"
+        )
+        self._interval = max(0.0, settings.telegram_draft_interval_seconds)
+        self._current: list[str] = []
+        self._draft_id = 0
+        self._last_draft_at = 0.0
+        self._draft_started = False
+        self.send_sec = 0.0
+        self.texts_sent: list[str] = []
+        self.images_sent = 0
+        self.last_message_id: int | None = None
+
+    # --- текст ---
+
+    def begin_text(self) -> None:
+        self._current = []
+        self._draft_id = random.randint(1, 2_147_483_647)
+        self._last_draft_at = 0.0
+        self._draft_started = False
+
+    async def push_text(self, delta: str) -> None:
+        if not delta:
+            return
+        self._current.append(delta)
+        if not self._drafts_enabled:
+            return
+        now = time.monotonic()
+        if now - self._last_draft_at < self._interval:
+            return
+        text = "".join(self._current)
+        if not text.strip():
+            return
+        started = time.monotonic()
+        try:
+            await self._telegram.send_message_draft(self._chat_id, self._draft_id, text)
+            self._draft_started = True
+        except AttributeError:
+            self._drafts_enabled = False
+            log.info("sendMessageDraft недоступен в клиенте Telegram — стриминг черновиком отключён")
+        except TelegramError as exc:
+            self._drafts_enabled = False
+            log.warning("sendMessageDraft не удался (chat_id=%s): %s", self._chat_id, exc)
+        finally:
+            self._last_draft_at = now
+            self.send_sec += time.monotonic() - started
+
+    def has_pending_text(self) -> bool:
+        return bool("".join(self._current).strip())
+
+    async def end_text(self, full_text: str) -> tuple[str | None, str | None]:
+        """Финализировать текстовый блок обычным сообщением."""
+        text = (full_text or "").strip() or "".join(self._current).strip()
+        self._current = []
+        self._draft_started = False
+        if not text:
+            return None, None
+        started = time.monotonic()
+        try:
+            message_id = await self._telegram.send_message(self._chat_id, text)
+            if isinstance(message_id, int):
+                self.last_message_id = message_id
+        except TelegramError as exc:
+            log.error("Не удалось отправить текст в chat_id=%s: %s", self._chat_id, exc)
+            return None, str(exc)
+        finally:
+            self.send_sec += time.monotonic() - started
+        self.texts_sent.append(text)
+        return text, None
+
+    async def finalize_partial(self) -> str | None:
+        if not self.has_pending_text():
+            self._current = []
+            return None
+        text = "".join(self._current).strip()
+        self._current = []
+        started = time.monotonic()
+        try:
+            message_id = await self._telegram.send_message(self._chat_id, text)
+            if isinstance(message_id, int):
+                self.last_message_id = message_id
+            self.texts_sent.append(text)
+            return text
+        except TelegramError as exc:
+            log.error("Не удалось отправить прерванный текст в chat_id=%s: %s", self._chat_id, exc)
+            return None
+        finally:
+            self.send_sec += time.monotonic() - started
+
+    # --- изображение ---
+
+    async def send_image(
+        self, attachment: Attachment, roots: list[Path], *, description: str | None = None
+    ) -> str | None:
+        path = resolve_attachment(attachment, roots)
+        if path is None:
+            return None
+        caption = (description if description is not None else attachment.description or "").strip() or None
+        started = time.monotonic()
+        try:
+            await self._telegram.send_photo(self._chat_id, path, caption)
+            self.images_sent += 1
+            return None
+        except TelegramError as exc:
+            log.error("Не удалось отправить изображение %s (chat_id=%s): %s", path.name, self._chat_id, exc)
+            return str(exc)
+        finally:
+            self.send_sec += time.monotonic() - started
 
 
 class MessageWorker:
@@ -116,6 +253,8 @@ class MessageWorker:
                 self.busy = max(0, self.busy - 1)
                 self.queue.task_done()
 
+    # ------------------------------------------------------------------ обработка
+
     async def handle_message(self, item: IncomingMessage) -> None:
         record = item.record
         started_wall = utcnow()
@@ -134,50 +273,352 @@ class MessageWorker:
         history, state = await asyncio.to_thread(
             self._store.load_dialog, item.chat_id, self._settings.history_limit
         )
+        clarification: ClarificationContext | None = None
+        if not item.from_callback:
+            clarification = await self._cancel_pending_clarifications(item)
+
         agent_started = time.monotonic()
+        streamer = getattr(self._agent, "process_stream", None)
+        if callable(streamer):
+            await self._handle_streaming(item, history, state, clarification, record, agent_started)
+        else:
+            await self._handle_legacy(item, history, state, clarification, record, agent_started)
+
+    async def _cancel_pending_clarifications(
+        self, item: IncomingMessage
+    ) -> ClarificationContext | None:
+        """Новое текстовое сообщение отменяет ожидающее уточнение темы (и его клавиатуру)."""
+        cancel = getattr(self._store, "cancel_pending_clarifications", None)
+        if cancel is None:
+            return None
         try:
-            result: AgentResult = await self._agent.process(item.text, history, state)
+            rows = await asyncio.to_thread(cancel, item.chat_id)
+        except Exception:  # noqa: BLE001
+            log.exception("Не удалось отменить ожидающие уточнения chat_id=%s", item.chat_id)
+            return None
+        if not rows:
+            return None
+        for row in rows:
+            message_id = row.get("message_id")
+            if isinstance(message_id, int):
+                try:
+                    await self._telegram.edit_message_reply_markup(item.chat_id, message_id, None)
+                except Exception as exc:  # noqa: BLE001 — клавиатура может быть уже недоступна
+                    log.warning("Не удалось убрать клавиатуру у сообщения %s: %s", message_id, exc)
+        latest = rows[0]
+        options: list[TopicOption] = []
+        for option in latest.get("topic_options") or []:
+            if isinstance(option, dict):
+                try:
+                    options.append(TopicOption.model_validate(option))
+                except Exception:  # noqa: BLE001
+                    continue
+        original = str(latest.get("original_message") or item.text)
+        log.info("Ожидающее уточнение chat_id=%s отменено новым сообщением", item.chat_id)
+        return ClarificationContext(
+            original_message=original,
+            clarification_message=latest.get("clarification_message"),
+            topic_options=options,
+        )
+
+    async def _handle_streaming(
+        self,
+        item: IncomingMessage,
+        history: list[Message],
+        state: dict[str, Any],
+        clarification: ClarificationContext | None,
+        record: RequestRecord | None,
+        agent_started: float,
+    ) -> None:
+        sender = BlockSender(self._settings, self._telegram, item.chat_id, item.chat_type)
+        result: AgentResult | None = None
+        send_error: str | None = None
+        try:
+            async for event in self._agent.process_stream(
+                item.text, history, state,
+                selected_topic=item.selected_topic, clarification=clarification,
+            ):
+                kind = event.get("type")
+                if kind == "text_start":
+                    sender.begin_text()
+                elif kind == "text_delta":
+                    await sender.push_text(str(event.get("text") or ""))
+                elif kind == "text_end":
+                    _, err = await sender.end_text(str(event.get("text") or ""))
+                    if err:
+                        send_error = send_error or err
+                elif kind == "image":
+                    attachment = Attachment(
+                        type="image",
+                        path=str(event.get("path") or ""),
+                        description=event.get("description"),
+                    )
+                    err = await sender.send_image(
+                        attachment, self._roots, description=event.get("description")
+                    )
+                    if err:
+                        send_error = send_error or err
+                elif kind == "result":
+                    payload = event.get("result")
+                    if isinstance(payload, AgentResult):
+                        result = payload
+                    elif payload is not None:
+                        result = AgentResult.model_validate(payload)
         except AgentClientError as exc:
-            agent_sec = time.monotonic() - agent_started
-            log.error("Агент не ответил (update_id=%s): %s", item.update_id, exc)
-            if record is not None:
-                record.agent_sec = agent_sec
-                record.stages.append(
-                    make_stage("rag_agent", "Ошибка обращения к RAG Agent", agent_sec,
-                               status="error", error=str(exc))
-                )
-            send_sec, send_error = await self._send_text(item.chat_id, ERROR_REPLY)
-            if record is not None:
-                record.stages.append(self._send_stage(send_sec, send_error))
-                await self._finalize(record, status="error", error=str(exc))
+            await self._fail_agent(
+                item, record, time.monotonic() - agent_started, str(exc), sender,
+            )
+            return
+        except Exception as exc:  # noqa: BLE001 — любая ошибка обработки не должна ронять consumer
+            log.exception("Ошибка обработки потока агента (update_id=%s)", item.update_id)
+            await self._fail_agent(
+                item, record, time.monotonic() - agent_started,
+                f"Ошибка обработки ответа агента: {type(exc).__name__}", sender,
+            )
             return
 
         agent_sec = time.monotonic() - agent_started
+        if result is None:
+            await self._fail_agent(
+                item, record, agent_sec, "Агент завершил работу без результата", sender,
+            )
+            return
+        await sender.finalize_partial()
+        await self._finish_result(
+            item, record, result, agent_sec, sender.texts_sent, sender, send_error,
+            send_attachments=False,
+        )
+
+    async def _handle_legacy(
+        self,
+        item: IncomingMessage,
+        history: list[Message],
+        state: dict[str, Any],
+        clarification: ClarificationContext | None,
+        record: RequestRecord | None,
+        agent_started: float,
+    ) -> None:
+        """Совместимость с клиентами без process_stream (старый агент/заглушки)."""
+        sender = BlockSender(self._settings, self._telegram, item.chat_id, item.chat_type)
+        try:
+            result = await self._agent.process(
+                item.text, history, state,
+                selected_topic=item.selected_topic, clarification=clarification,
+            )
+        except AgentClientError as exc:
+            await self._fail_agent(
+                item, record, time.monotonic() - agent_started, str(exc), sender,
+            )
+            return
+        agent_sec = time.monotonic() - agent_started
+        send_error: str | None = None
+        texts: list[str] = []
+        if result.content:
+            for block in result.content:
+                if isinstance(block, TextBlock):
+                    _, err = await sender.end_text(block.content)
+                    if err:
+                        send_error = send_error or err
+                    else:
+                        texts.append(block.content)
+                elif isinstance(block, ImageBlock):
+                    asset = next((img for img in result.images if img.image_id == block.image_id), None)
+                    if asset is None:
+                        continue
+                    attachment = Attachment(type="image", path=asset.path, description=asset.description)
+                    err = await sender.send_image(attachment, self._roots)
+                    if err:
+                        send_error = send_error or err
+        elif result.status != "clarification":
+            _, err = await sender.end_text(result.message)
+            if err:
+                send_error = send_error or err
+            else:
+                texts.append(result.message)
+        await self._finish_result(
+            item, record, result, agent_sec, texts, sender, send_error, send_attachments=True
+        )
+
+    async def _fail_agent(
+        self,
+        item: IncomingMessage,
+        record: RequestRecord | None,
+        agent_sec: float,
+        error: str,
+        sender: BlockSender,
+    ) -> None:
+        log.error("Агент не ответил (update_id=%s): %s", item.update_id, error)
+        if record is not None:
+            record.agent_sec = agent_sec
+            record.stages.append(
+                make_stage("rag_agent", "Ошибка обращения к RAG Agent", agent_sec,
+                           status="error", error=error)
+            )
+        partial = await sender.finalize_partial()
+        send_error = error
+        if partial is None:
+            _, text_error = await self._send_text(item.chat_id, ERROR_REPLY)
+            if text_error:
+                send_error = text_error
+        if record is not None:
+            record.stages.append(self._send_stage(sender.send_sec, send_error))
+            await self._finalize(record, status="error", error=error)
+
+    async def _finish_result(
+        self,
+        item: IncomingMessage,
+        record: RequestRecord | None,
+        result: AgentResult,
+        agent_sec: float,
+        texts_sent: list[str],
+        sender: BlockSender,
+        send_error: str | None,
+        *,
+        send_attachments: bool = True,
+    ) -> None:
         if record is not None:
             record.agent_sec = agent_sec
             record.stages.append(
                 make_stage(
                     "rag_agent", "SearchPlan сформирован · ответ получен", agent_sec,
-                    started_at=started_wall, finished_at=utcnow(),
+                    started_at=record.started_at, finished_at=utcnow(),
                 )
             )
             self._add_metrics_stages(record, result)
 
-        # сохраняем диалог до отправки вложений: сбой Telegram не должен терять историю и state
-        await asyncio.to_thread(
-            self._store.save_turn, item.chat_id, item.text, result.message, result.state.to_dict()
-        )
+        assistant_text = result.message or "\n\n".join(texts_sent)
         send_started = time.monotonic()
-        _, send_error = await self._send_text(item.chat_id, result.message)
-        attach_errors = await self._send_attachments(item.chat_id, result.attachments)
-        send_sec = time.monotonic() - send_started
-        if send_error is None and attach_errors:
-            send_error = attach_errors[0]
+        attachments_count = sender.images_sent
+
+        if result.status == "clarification":
+            error, options = await self._send_clarification(item, result)
+            if error:
+                send_error = send_error or error
+        elif result.status == "not_found":
+            if result.message.strip():
+                _, err = await self._send_text(item.chat_id, result.message)
+                if err:
+                    send_error = send_error or err
+        else:
+            if not texts_sent and result.message.strip():
+                _, err = await self._send_text(item.chat_id, result.message)
+                if err:
+                    send_error = send_error or err
+            if send_attachments and result.attachments:
+                doc_errors = await self._send_attachments(item.chat_id, list(result.attachments))
+                attachments_count += max(0, len(result.attachments) - len(doc_errors))
+                if doc_errors:
+                    send_error = send_error or doc_errors[0]
+            if result.follow_up_options:
+                error, _ = await self._send_clarification(
+                    item, result, attach_to_message_id=sender.last_message_id
+                )
+                if error:
+                    send_error = send_error or error
+
+        # сохраняем диалог: сбой Telegram не должен терять историю и state
+        if item.from_callback:
+            await asyncio.to_thread(
+                self._store.save_assistant, item.chat_id, assistant_text, result.state.to_dict()
+            )
+        else:
+            await asyncio.to_thread(
+                self._store.save_turn, item.chat_id, item.text, assistant_text, result.state.to_dict()
+            )
+
+        send_sec = sender.send_sec + (time.monotonic() - send_started)
         if record is not None:
-            record.attachments_count = len(result.attachments)
+            record.attachments_count = attachments_count
             record.stages.append(self._send_stage(send_sec, send_error))
             status = "not_found" if result.status == "not_found" else "success"
             await self._finalize(record, status=status, agent_status=result.status, error=send_error)
+
+    async def _send_clarification(
+        self, item: IncomingMessage, result: AgentResult, *,
+        attach_to_message_id: int | None = None,
+    ) -> tuple[str | None, int]:
+        """Отправить уточняющий вопрос с inline-кнопками и сохранить ожидание выбора.
+
+        Кнопки могут быть темами-процессами (LLM №1, process_id заполнен) или вариантами
+        продолжения обычным текстом (LLM №2, process_id=None).
+        """
+        options = list(result.topic_options)
+        if not options and result.follow_up_options:
+            options = [
+                TopicOption(process_id=None, title=title)
+                for title in result.follow_up_options
+                if isinstance(title, str) and title.strip()
+            ]
+        clarification_id = uuid.uuid4().hex[:8]
+        keyboard: dict[str, Any] | None = None
+        if options:
+            keyboard = {
+                "inline_keyboard": [
+                    [{
+                        "text": option.title[:60],
+                        "callback_data": f"clr:{clarification_id}:{index}",
+                    }]
+                    for index, option in enumerate(options)
+                ]
+            }
+        created = False
+        create = getattr(self._store, "create_clarification", None)
+        if options and create is not None:
+            try:
+                await asyncio.to_thread(
+                    create,
+                    clarification_id,
+                    item.chat_id,
+                    None,
+                    item.text,
+                    result.message,
+                    [option.model_dump() for option in options],
+                )
+                created = True
+            except Exception:  # noqa: BLE001
+                log.exception("Не удалось сохранить ожидающее уточнение chat_id=%s", item.chat_id)
+        if attach_to_message_id is not None:
+            # ответ уже отправлен (status=success): добавляем кнопки к последнему сообщению
+            try:
+                await self._telegram.edit_message_reply_markup(
+                    item.chat_id, attach_to_message_id, keyboard
+                )
+                message_id = attach_to_message_id
+            except (TelegramError, AttributeError) as exc:
+                log.warning(
+                    "Не удалось добавить кнопки к сообщению %s: %s", attach_to_message_id, exc
+                )
+                if created:
+                    cancel = getattr(self._store, "cancel_clarification", None)
+                    if cancel is not None:
+                        try:
+                            await asyncio.to_thread(cancel, clarification_id)
+                        except Exception:  # noqa: BLE001
+                            log.exception("Не удалось отменить уточнение %s", clarification_id)
+                return str(exc), len(options)
+        else:
+            try:
+                message_id = await self._telegram.send_message(
+                    item.chat_id, result.message, reply_markup=keyboard
+                )
+            except TelegramError as exc:
+                log.error("Не удалось отправить уточнение в chat_id=%s: %s", item.chat_id, exc)
+                if created:
+                    cancel = getattr(self._store, "cancel_clarification", None)
+                    if cancel is not None:
+                        try:
+                            await asyncio.to_thread(cancel, clarification_id)
+                        except Exception:  # noqa: BLE001
+                            log.exception("Не удалось отменить уточнение %s", clarification_id)
+                return str(exc), len(options)
+        if created and isinstance(message_id, int):
+            setter = getattr(self._store, "set_clarification_message_id", None)
+            if setter is not None:
+                try:
+                    await asyncio.to_thread(setter, clarification_id, message_id)
+                except Exception:  # noqa: BLE001
+                    log.exception("Не удалось сохранить message_id уточнения %s", clarification_id)
+        return None, len(options)
 
     def _add_metrics_stages(self, record: RequestRecord, result: AgentResult) -> None:
         metrics = result.metrics
@@ -266,4 +707,4 @@ class MessageWorker:
         return errors
 
 
-__all__ = ["IncomingMessage", "MessageWorker", "ERROR_REPLY", "Message"]
+__all__ = ["BlockSender", "IncomingMessage", "MessageWorker", "ERROR_REPLY", "Message"]

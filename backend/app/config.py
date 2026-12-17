@@ -30,6 +30,11 @@ class BackendSettings(BaseSettings):
     telegram_polling_enabled: bool = True
     telegram_poll_timeout_seconds: int = 25
     telegram_poll_retry_seconds: float = 3.0
+    # Streaming: черновики sendMessageDraft в приватных чатах + финальное сообщение
+    telegram_stream_enabled: bool = True
+    telegram_draft_interval_seconds: float = 0.8
+    # Сколько живёт предложение выбрать тему (сек)
+    clarification_ttl_seconds: int = 3600
 
     # --- RAG-агент (внутри Docker-сети — по имени сервиса) ---
     agent_url: str = "http://agent:8000"

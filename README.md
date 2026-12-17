@@ -429,3 +429,26 @@ docker compose logs -f agent      rem RAG-агент
 - `search-chunk "какое подразделение указать в шапке документа"` → чанк шага «Заполнить шапку и
   указать цех-получатель» (и чанк шага «Проверить документ перед проведением») с id шага и процесса.
 - Повторный `index` без `--force`: «обработано: 0; пропущено (без изменений): 2».
+
+## Уточнение темы, блоки ответа и стриминг
+
+Первый LLM-вызов (`agent/analyzer.py`) возвращает `AnalysisResponse`: `status` = `answer` | `clarification` | `no_rag`.
+При `clarification` агент возвращает `clarification_message` и `topic_options` (только реальные процессы из каталога БД).
+Backend отправляет уточнение с Inline Keyboard (`callback_data = clr:<8hex>:<index>`) и сохраняет ожидание в таблице
+`telegram_clarifications` (статусы active/consumed/cancelled, TTL `CLARIFICATION_TTL_SECONDS`).
+
+- Нажатие кнопки: `callback_query` → атомарный `consume_clarification` → `SelectedTopic` → агент получает `selected_topic`;
+  старая клавиатура снимается, повторные/неверные callback обработку не запускают.
+- Ответ текстом: новое сообщение отменяет ожидание (`cancel_pending_clarifications`), клавиатура снимается,
+  агенту передаётся `ClarificationContext` (исходный вопрос + текст уточнения) — агент сам выбирает тему.
+- `state.current_topic` обновляется только после подтверждения темы агентом.
+
+Второй LLM-вызов (`agent/response_generator.py`) — потоковый (`stream_json`) и возвращает `AgentResponse`:
+`status` + упорядоченный `content` из блоков `text` / `image` (с `image_id` из результатов текущего поиска).
+`agent/stream_parser.py` разбирает JSON по мере генерации, `agent/validation.py` проверяет схемы, `image_id`,
+принадлежность процессу/шагу, дубликаты и длины текстовых блоков (при ошибке — до 2 попыток, безопасный fallback).
+
+Telegram Backend (`backend/app/services/worker.py`) отправляет блоки строго по порядку: картинка (`sendPhoto`) → текст
+(стриминг через `sendMessageDraft` в приватных чатах, затем финальное `sendMessage`) → следующая картинка и т.д.
+Если стриминг недоступен или `TELEGRAM_STREAM_ENABLED=false`, текст отправляется обычным сообщением.
+Агент отдаёт события через `POST /process/stream` (NDJSON), а `/process` остаётся для непотокового вызова.

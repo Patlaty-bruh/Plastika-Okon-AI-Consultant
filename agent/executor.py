@@ -72,11 +72,10 @@ async def execute_plan(
         input={
             "depth": plan.depth,
             "process_id": plan.process_id,
-            "needs_rag": plan.needs_rag,
             "queries": list(plan.queries),
         },
     ) as node:
-        if not plan.needs_rag or not plan.queries:
+        if not plan.queries:
             result.messages.append("Поисковые запросы не заданы — искать нечего.")
             node.update(output=_execution_summary(result))
             return result
@@ -294,12 +293,22 @@ def format_retrieved_materials(execution: ExecutionResult) -> str:
             lines.append(f"- «{process.title}»{description} (документ: {process.source_file_name})")
         sections.append("\n".join(lines))
 
+    step_images: dict[int, list[int]] = {}
+    for image in execution.images:
+        step_images.setdefault(image.step_id, []).append(image.id)
+
     if execution.steps:
         lines = ["Шаги:"]
         for step in execution.steps:
             process_title = process_titles.get(step.process_id, "процесс")
             body = step.content or step.short_description or ""
-            lines.append(f"- Процесс «{process_title}», шаг {step.order_number}. «{step.title}»: {body}")
+            images_note = ""
+            ids = step_images.get(step.id)
+            if ids:
+                images_note = " [иллюстрации шага: " + ", ".join(f"image_id={i}" for i in ids) + "]"
+            lines.append(
+                f"- Процесс «{process_title}», шаг {step.order_number}. «{step.title}»: {body}{images_note}"
+            )
         sections.append("\n".join(lines))
 
     # Чанки — это размеченные куски текста шагов: если полный текст шага уже в промпте,
@@ -311,11 +320,20 @@ def format_retrieved_materials(execution: ExecutionResult) -> str:
         lines.extend(f"- {chunk.content}" for chunk in chunks)
         sections.append("\n".join(lines))
 
-    image_captions = [image.caption or image.description for image in execution.images]
-    image_captions = [caption for caption in image_captions if caption]
-    if image_captions:
-        lines = ["Подписи к иллюстрациям из документации:"]
-        lines.extend(f"- {caption}" for caption in image_captions)
+    if execution.images:
+        steps_by_id = {step.id: step for step in execution.steps}
+        lines = ["Доступные изображения (image_id → принадлежность и описание):"]
+        for image in execution.images:
+            step = steps_by_id.get(image.step_id)
+            process_title = process_titles.get(step.process_id, "процесс") if step else "процесс"
+            step_order = step.order_number if step else "?"
+            step_title = step.title if step else ""
+            description = image.caption or image.description or "без описания"
+            highlights = f" · красной рамкой выделено: {image.highlights}" if image.highlights else ""
+            lines.append(
+                f"- image_id={image.id} · процесс «{process_title}», шаг {step_order}. «{step_title}»"
+                f" · порядок в шаге {image.order_number} · {description}{highlights}"
+            )
         sections.append("\n".join(lines))
 
     if execution.source_files:

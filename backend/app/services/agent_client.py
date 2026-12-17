@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import AsyncIterator
+from typing import Any
 
 import httpx
 from pydantic import ValidationError
 
-from agent.schemas import AgentResult, Message
+from agent.schemas import AgentResult, ClarificationContext, Message, SelectedTopic
 from backend.app.config import BackendSettings
 
 log = logging.getLogger(__name__)
@@ -31,13 +34,42 @@ class AgentClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def process(self, message: str, history: list[Message], state: dict | None) -> AgentResult:
-        """Отправить сообщение с историей и state, вернуть провалидированный ответ агента."""
-        payload = {
+    def _payload(
+        self,
+        message: str,
+        history: list[Message],
+        state: dict | None,
+        selected_topic: SelectedTopic | dict[str, Any] | None,
+        clarification: ClarificationContext | dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "message": message,
             "history": [m.model_dump() for m in history],
             "state": state or None,
         }
+        if selected_topic is not None:
+            payload["selected_topic"] = (
+                selected_topic.model_dump() if isinstance(selected_topic, SelectedTopic) else selected_topic
+            )
+        if clarification is not None:
+            payload["clarification"] = (
+                clarification.model_dump()
+                if isinstance(clarification, ClarificationContext)
+                else clarification
+            )
+        return payload
+
+    async def process(
+        self,
+        message: str,
+        history: list[Message],
+        state: dict | None,
+        *,
+        selected_topic: SelectedTopic | dict[str, Any] | None = None,
+        clarification: ClarificationContext | dict[str, Any] | None = None,
+    ) -> AgentResult:
+        """Отправить сообщение с историей и state, вернуть провалидированный ответ агента."""
+        payload = self._payload(message, history, state, selected_topic, clarification)
         try:
             response = await self._client.post("/process", json=payload, headers=self._headers)
         except httpx.HTTPError as exc:
@@ -50,6 +82,43 @@ class AgentClient:
             return AgentResult.model_validate(response.json())
         except ValidationError as exc:
             raise AgentClientError(f"Некорректный ответ агента: {exc}") from exc
+
+    async def process_stream(
+        self,
+        message: str,
+        history: list[Message],
+        state: dict | None,
+        *,
+        selected_topic: SelectedTopic | dict[str, Any] | None = None,
+        clarification: ClarificationContext | dict[str, Any] | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Потоковый вызов агента: события NDJSON (text_start/text_delta/text_end/image/result)."""
+        payload = self._payload(message, history, state, selected_topic, clarification)
+        try:
+            async with self._client.stream(
+                "POST", "/process/stream", json=payload, headers=self._headers
+            ) as response:
+                if response.status_code != 200:
+                    body = await response.aread()
+                    raise AgentClientError(
+                        f"Агент вернул HTTP {response.status_code}: "
+                        f"{body.decode('utf-8', errors='replace')[:300]}"
+                    )
+                async for line in response.aiter_lines():
+                    text = line.strip()
+                    if not text:
+                        continue
+                    try:
+                        event = json.loads(text)
+                    except ValueError as exc:
+                        raise AgentClientError("Некорректный поток ответа агента") from exc
+                    if not isinstance(event, dict):
+                        continue
+                    if event.get("type") == "error":
+                        raise AgentClientError(str(event.get("message") or "Ошибка агента"))
+                    yield event
+        except httpx.HTTPError as exc:
+            raise AgentClientError(f"Агент недоступен: {type(exc).__name__}") from exc
 
     async def health(self) -> bool:
         try:

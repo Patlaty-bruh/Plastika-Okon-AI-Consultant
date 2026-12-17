@@ -10,6 +10,7 @@ import os
 # Тесты не должны отправлять трассировку Opik в реальный проект.
 os.environ["OPIK_ENABLED"] = "false"
 
+import json
 import sys
 from pathlib import Path
 
@@ -39,7 +40,7 @@ class FakeDocAgent:
         self._result = result or AgentResult(status="success", message="Ответ агента")
         self._error = error
 
-    async def process_message(self, message, history=None, state=None):
+    async def process_message(self, message, history=None, state=None, **kwargs):
         self.calls.append((message, list(history or []), state))
         if self._error is not None:
             raise self._error
@@ -127,6 +128,29 @@ def process_maps_llm_error_to_502() -> None:
 
 # ---------- запуск ----------
 
+
+
+class FakeStreamDocAgent(FakeDocAgent):
+    async def process_message_stream(self, message, history=None, state=None, **kwargs):
+        yield {"type": "text_start"}
+        yield {"type": "text_delta", "text": "Поток "}
+        yield {"type": "text_delta", "text": "ответа"}
+        yield {"type": "text_end", "text": "Поток ответа"}
+        yield {"type": "result", "result": {"status": "success", "message": "Поток ответа"}}
+
+
+@test
+def process_stream_returns_ndjson_events() -> None:
+    fake = FakeStreamDocAgent()
+    payload = {"message": "вопрос", "selected_topic": {"process_id": 4, "title": "Производство без заказа"}}
+    with _client(fake) as client:
+        response = client.post("/process/stream", json=payload)
+    assert response.status_code == 200, response.text
+    events = [json.loads(line) for line in response.text.splitlines() if line.strip()]
+    assert [e["type"] for e in events] == ["text_start", "text_delta", "text_delta", "text_end", "result"], events
+    assert events[0]["type"] == "text_start"
+    assert "".join(e.get("text", "") for e in events if e["type"] == "text_delta") == "Поток ответа"
+    assert events[-1]["result"]["status"] == "success"
 
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):

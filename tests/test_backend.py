@@ -40,7 +40,9 @@ sys.path.insert(0, str(PROJECT_ROOT))
 import httpx  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from agent.schemas import AgentResult, AgentState, Attachment, CurrentTopic, Message  # noqa: E402
+from agent.schemas import (  # noqa: E402
+    AgentResult, AgentState, Attachment, CurrentTopic, Message, TopicOption,
+)
 from backend.app.config import BackendSettings  # noqa: E402
 from backend.app.main import create_app  # noqa: E402
 from backend.app.services.agent_client import AgentClient, AgentClientError  # noqa: E402
@@ -67,6 +69,8 @@ class FakeStore:
         self.states: dict[int, dict] = {}
         self.updates: set[int] = set()
         self.schema_inits = 0
+        self.clarifications: dict[str, dict] = {}
+        self.clarification_seq = 0
 
     def init_schema(self) -> None:
         self.schema_inits += 1
@@ -89,6 +93,47 @@ class FakeStore:
         self.messages.append((chat_id, "assistant", assistant_message))
         self.states[chat_id] = copy.deepcopy(state)
 
+    def save_assistant(self, chat_id: int, assistant_message: str, state: dict) -> None:
+        self.messages.append((chat_id, "assistant", assistant_message))
+        self.states[chat_id] = copy.deepcopy(state)
+
+    # --- ожидающие уточнения ---
+
+    def create_clarification(self, cid, chat_id, message_id, original, clarification, options):
+        self.clarifications[cid] = {
+            "id": cid, "chat_id": chat_id, "message_id": message_id,
+            "original_message": original, "clarification_message": clarification,
+            "topic_options": copy.deepcopy(options), "status": "active", "created_at": 0,
+        }
+        self.clarification_seq += 1
+        self.clarifications[cid]["created_at"] = self.clarification_seq
+
+    def set_clarification_message_id(self, cid, message_id):
+        if cid in self.clarifications:
+            self.clarifications[cid]["message_id"] = message_id
+
+    def cancel_clarification(self, cid):
+        row = self.clarifications.get(cid)
+        if row and row["status"] == "active":
+            row["status"] = "cancelled"
+
+    def cancel_pending_clarifications(self, chat_id):
+        rows = [
+            r for r in self.clarifications.values()
+            if r["chat_id"] == chat_id and r["status"] == "active"
+        ]
+        for r in rows:
+            r["status"] = "cancelled"
+        rows.sort(key=lambda r: r["created_at"], reverse=True)
+        return [copy.deepcopy(r) for r in rows]
+
+    def consume_clarification(self, cid, chat_id):
+        row = self.clarifications.get(cid)
+        if not row or row["chat_id"] != chat_id or row["status"] != "active":
+            return None
+        row["status"] = "consumed"
+        return copy.deepcopy(row)
+
 
 class FakeTelegram:
     """Заглушка Telegram Bot API: отдаёт заранее заданные пачки обновлений getUpdates."""
@@ -109,6 +154,14 @@ class FakeTelegram:
         self.deleted_webhooks = 0
         self.offsets: list[int | None] = []
         self.fail_updates = fail_updates
+        self._message_id = 1000
+        self.drafts: list[tuple] = []
+        self.markups_removed: list[tuple] = []
+        self.edited_markups: list[tuple] = []
+        self.callback_answers: list[tuple] = []
+        self.sent_markup: list[tuple] = []
+        self.fail_drafts = False
+        self.draft_supported = True
 
     async def get_webhook_info(self) -> dict:
         self.webhook_info_calls += 1
@@ -129,8 +182,27 @@ class FakeTelegram:
         await asyncio.sleep(0.01)
         return []
 
-    async def send_message(self, chat_id: int, text: str) -> None:
+    async def send_message(self, chat_id: int, text: str, *, reply_markup=None) -> int | None:
+        self._message_id += 1
         self.sent.append(("message", chat_id, text))
+        if reply_markup is not None:
+            self.sent_markup.append((chat_id, self._message_id, reply_markup))
+        return self._message_id
+
+    async def send_message_draft(self, chat_id: int, draft_id: int, text: str) -> None:
+        if not self.draft_supported:
+            raise AttributeError("sendMessageDraft")
+        if self.fail_drafts:
+            raise TelegramError("Telegram sendMessageDraft: Bad Request")
+        self.drafts.append((chat_id, draft_id, text))
+
+    async def edit_message_reply_markup(self, chat_id: int, message_id: int, reply_markup=None) -> None:
+        self.markups_removed.append((chat_id, message_id))
+        if reply_markup is not None:
+            self.edited_markups.append((chat_id, message_id, reply_markup))
+
+    async def answer_callback_query(self, callback_query_id: str, text: str | None = None) -> None:
+        self.callback_answers.append((callback_query_id, text))
 
     async def send_photo(self, chat_id: int, file_path: Path, caption: str | None = None) -> None:
         self._maybe_fail(file_path)
@@ -155,10 +227,15 @@ class FakeAgent:
         self.finished: list[float] = []
         self._handler = handler
         self._delay = delay
+        self.extra_calls: list[dict] = []
 
-    async def process(self, message: str, history: list[Message], state: dict) -> AgentResult:
+    async def process(
+        self, message: str, history: list[Message], state: dict, *,
+        selected_topic=None, clarification=None,
+    ) -> AgentResult:
         self.started.append(time.monotonic())
         self.calls.append((message, list(history), copy.deepcopy(state)))
+        self.extra_calls.append({"selected_topic": selected_topic, "clarification": clarification})
         if self._delay:
             await asyncio.sleep(self._delay)
         self.finished.append(time.monotonic())
@@ -453,10 +530,10 @@ def agent_error_sends_error_reply_and_continues() -> None:
         tmp_path = Path(tmp)
 
         class FailingOnce(FakeAgent):
-            async def process(self, message, history, state):
+            async def process(self, message, history, state, **kwargs):
                 if message == "сбой":
                     raise AgentClientError("агент недоступен")
-                return await super().process(message, history, state)
+                return await super().process(message, history, state, **kwargs)
 
         store = FakeStore()
         telegram = FakeTelegram([[_update(1, "сбой")], [_update(2, "нормальный")]])
@@ -623,7 +700,8 @@ def telegram_get_updates_passes_offset_and_timeout() -> None:
         assert first == [{"update_id": 10, "message": {"text": "x"}}]
         assert second == first
         assert seen[0]["path"] == "/bot123:token/getUpdates"
-        assert seen[0]["timeout"] == "25" and seen[0]["allowed_updates"] == '["message"]'
+        assert seen[0]["timeout"] == "25", seen[0]
+        assert json.loads(seen[0]["allowed_updates"]) == ["message", "callback_query"], seen[0]
         assert "offset" not in seen[0]
         assert seen[1]["offset"] == "11"
 
@@ -675,6 +753,452 @@ def dialog_store_persists_in_postgres() -> None:
 
 # ---------- запуск ----------
 
+
+
+# ---------- новые сценарии: уточнение темы, кнопки, текст, стриминг ----------
+
+
+class FakeStreamAgent(FakeAgent):
+    """Заглушка агента с поточным вызовом process_stream."""
+
+    def __init__(self, handler):
+        self._stream_handler = handler
+        self.calls = []
+        self.extra_calls = []
+        self.started = []
+        self.finished = []
+
+    async def process_stream(
+        self, message, history, state, *, selected_topic=None, clarification=None,
+    ):
+        self.started.append(time.monotonic())
+        self.calls.append((message, list(history), copy.deepcopy(state)))
+        self.extra_calls.append({"selected_topic": selected_topic, "clarification": clarification})
+        async for event in self._stream_handler(message, history, state, selected_topic, clarification):
+            yield event
+        self.finished.append(time.monotonic())
+
+    async def process(self, message, history, state, **kwargs):  # pragma: no cover
+        raise AssertionError("legacy-путь не должен вызываться при наличии process_stream")
+
+
+def _callback_update(update_id: int, data: str, *, message_id: int = 555, chat_id: int = CHAT_ID, user_id: int = USER_ID) -> dict:
+    return {
+        "update_id": update_id,
+        "callback_query": {
+            "id": f"cb-{update_id}",
+            "data": data,
+            "from": {"id": user_id},
+            "message": {"chat": {"id": chat_id}, "message_id": message_id},
+        },
+    }
+
+
+CLARIFY_OPTIONS = [
+    {"process_id": 4, "title": "Производство без заказа"},
+    {"process_id": 5, "title": "Учет ТМЦ в эксплуатации"},
+]
+
+
+def _stream_events(blocks, *, state=None):
+    events = []
+    for block in blocks:
+        if block["type"] == "text":
+            events.append({"type": "text_start"})
+            text = block["content"]
+            for i in range(0, len(text), 5):
+                events.append({"type": "text_delta", "text": text[i:i + 5]})
+            events.append({"type": "text_end", "text": text})
+        else:
+            events.append({"type": "image", "image_id": block["image_id"], "path": block["path"], "description": block.get("description")})
+    from agent.schemas import AgentResponse
+    result = AgentResult(
+        status="success",
+        message="",
+        content=AgentResponse.model_validate({"status": "success", "content": blocks}).content,
+        state=state or AgentState(),
+    )
+    events.append({"type": "result", "result": result.model_dump()})
+    return events
+
+
+@test
+def clarification_keyboard_and_button_selection() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        files = _make_files(tmp_path)
+        store = FakeStore()
+        telegram = FakeTelegram([[_update(1, "как это сделать?")]])
+
+        async def handler(message, history, state, selected_topic, clarification):
+            if selected_topic is None:
+                yield {
+                    "type": "result",
+                    "result": AgentResult(
+                        status="clarification",
+                        message="Уточните, о каком процессе речь?",
+                        topic_options=[TopicOption(**opt) for opt in CLARIFY_OPTIONS],
+                        state=AgentState(),
+                    ).model_dump(),
+                }
+                return
+            topic = CurrentTopic(title=selected_topic["title"], process_id=selected_topic["process_id"])
+            for event in _stream_events(
+                [{"type": "text", "content": "Откройте журнал."}, {"type": "image", "image_id": 101, "path": str(files["image"]), "description": "Журнал"}],
+                state=AgentState(current_topic=topic),
+            ):
+                yield event
+
+        agent = FakeStreamAgent(handler)
+        app = _run_polling(_settings(tmp_path), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: len(store.clarifications) == 1)
+            row = next(iter(store.clarifications.values()))
+            assert row["status"] == "active", row
+            assert row["message_id"] is not None and row["original_message"] == "как это сделать?", row
+            assert row["topic_options"] == CLARIFY_OPTIONS
+            markup = telegram.sent_markup[0][2]
+            buttons = [b for row_ in markup["inline_keyboard"] for b in row_]
+            assert [b["text"] for b in buttons] == [o["title"] for o in CLARIFY_OPTIONS], buttons
+            data = buttons[0]["callback_data"]
+            assert data == f"clr:{row['id']}:0", data
+            assert all(len(b["callback_data"]) <= 64 for b in buttons)
+            telegram.batches.append([_callback_update(10, data, message_id=row["message_id"])])
+            _wait_until(lambda: len(agent.calls) >= 2 and any(x[0] == "photo" for x in telegram.sent))
+            client.get("/health")
+        assert agent.calls[1][0] == "как это сделать?", agent.calls[1]
+        assert agent.extra_calls[1]["selected_topic"] == {"process_id": 4, "title": "Производство без заказа"}
+        assert agent.extra_calls[1]["clarification"] is None
+        assert store.clarifications[row["id"]]["status"] == "consumed"
+        assert (CHAT_ID, row["message_id"]) in telegram.markups_removed, telegram.markups_removed
+        assert telegram.callback_answers, telegram.callback_answers
+        assert store.states[CHAT_ID]["current_topic"]["process_id"] == 4
+        # порядок: текстовая часть стрима → финальное сообщение, затем картинка
+        kinds = [x[0] for x in telegram.sent]
+        assert kinds[-2:] == ["message", "photo"], telegram.sent
+        assert ("message", CHAT_ID, "Откройте журнал.") in telegram.sent, telegram.sent
+        assert any(kind == "assistant" for _, kind, _ in store.messages), store.messages
+
+
+@test
+def old_or_invalid_callback_does_not_start_processing() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        store = FakeStore()
+        telegram = FakeTelegram([[_update(1, "непонятно")]])
+
+        class ClarifyAgent(FakeAgent):
+            def __init__(self):
+                super().__init__(lambda m, h, s: AgentResult(
+                    status="clarification", message="Уточните тему",
+                    topic_options=[TopicOption(**opt) for opt in CLARIFY_OPTIONS],
+                ))
+
+        agent = ClarifyAgent()
+        app = _run_polling(_settings(tmp_path), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: len(store.clarifications) == 1)
+            row = next(iter(store.clarifications.values()))
+            good = f"clr:{row['id']}:1"
+            bad_id = "clr:deadbeef:0"
+            bad_index = f"clr:{row['id']}:9"
+            malformed = "мусор"
+            # неверный id и мусор не запускают обработку
+            telegram.batches.append([_callback_update(10, bad_id), _callback_update(11, malformed)])
+            _wait_until(lambda: len(telegram.callback_answers) >= 1)
+            assert len(agent.calls) == 1, agent.calls
+            # неверный индекс: ожидание ещё активно, но обработка не запускается
+            # (сначала проверим хороший выбор, затем повторим её — должно быть отклонено)
+            telegram.batches.append([_callback_update(12, good)])
+            _wait_until(lambda: len(agent.calls) >= 2)
+            telegram.batches.append([_callback_update(13, good)])
+            _wait_until(lambda: len(telegram.callback_answers) >= 3)
+            telegram.batches.append([_callback_update(14, bad_index)])
+            _wait_until(lambda: len(telegram.callback_answers) >= 4)
+            time.sleep(0.1)
+            client.get("/health")
+        assert len(agent.calls) == 2, agent.calls
+        assert agent.extra_calls[1]["selected_topic"] == {"process_id": 5, "title": "Учет ТМЦ в эксплуатации"}
+        texts = [text for cid, text in telegram.callback_answers]
+        assert any("неактуально" in (text or "").lower() for text in texts), texts
+
+
+@test
+def custom_text_cancels_clarification_and_is_passed_to_agent() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        store = FakeStore()
+        telegram = FakeTelegram([[_update(1, "как это сделать?")]])
+
+        class Agent(FakeAgent):
+            def __init__(self):
+                super().__init__(self._handle)
+
+            def _handle(self, message, history, state):
+                if message == "как это сделать?":
+                    return AgentResult(
+                        status="clarification", message="Уточните тему",
+                        topic_options=[TopicOption(**opt) for opt in CLARIFY_OPTIONS],
+                    )
+                return AgentResult(
+                    status="success", message="Инструкция по перемещению",
+                    state=AgentState(current_topic=CurrentTopic(title="Перемещение товаров", process_id=7)),
+                )
+
+        agent = Agent()
+        app = _run_polling(_settings(tmp_path), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: len(store.clarifications) == 1)
+            row = next(iter(store.clarifications.values()))
+            assert agent.extra_calls[0]["clarification"] is None
+            telegram.batches.append([_update(2, "Меня интересует оформление перемещения товара")])
+            _wait_until(lambda: len(agent.calls) >= 2)
+            time.sleep(0.05)
+            client.get("/health")
+        assert agent.calls[1][0] == "Меня интересует оформление перемещения товара"
+        ctx = agent.extra_calls[1]["clarification"]
+        assert ctx is not None, agent.extra_calls[1]
+        assert ctx.original_message == "как это сделать?", ctx
+        assert ctx.clarification_message == "Уточните тему", ctx
+        assert agent.extra_calls[1]["selected_topic"] is None
+        assert store.clarifications[row["id"]]["status"] == "cancelled", store.clarifications
+        assert (CHAT_ID, row["message_id"]) in telegram.markups_removed
+        assert len(agent.calls) == 2
+        assert store.states[CHAT_ID]["current_topic"]["process_id"] == 7
+        # история сохранена в порядке: исходный ход с уточнением, затем ответ на уточнение
+        roles = [(kind, text) for _, kind, text in store.messages]
+        assert roles[0] == ("user", "как это сделать?") and roles[1][0] == "assistant"
+        assert roles[2] == ("user", "Меня интересует оформление перемещения товара")
+        assert roles[3] == ("assistant", "Инструкция по перемещению")
+
+
+@test
+def new_full_question_during_clarification_updates_topic() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        store = FakeStore()
+        telegram = FakeTelegram([[_update(1, "непонятно")]])
+
+        def handler(message, history, state):
+            if message == "непонятно":
+                return AgentResult(
+                    status="clarification", message="Уточните тему",
+                    topic_options=[TopicOption(**opt) for opt in CLARIFY_OPTIONS],
+                )
+            return AgentResult(
+                status="success", message="Новый ответ",
+                state=AgentState(current_topic=CurrentTopic(title="Создание заказа клиента", process_id=13)),
+            )
+
+        agent = FakeAgent(handler)
+        app = _run_polling(_settings(tmp_path), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: len(store.clarifications) == 1)
+            telegram.batches.append([_update(2, "Как создать заказ клиента?")])
+            _wait_until(lambda: len(agent.calls) >= 2)
+            client.get("/health")
+        assert agent.extra_calls[1]["clarification"].original_message == "непонятно"
+        assert store.states[CHAT_ID]["current_topic"]["process_id"] == 13
+        assert len(store.clarifications) == 1 and next(iter(store.clarifications.values()))["status"] == "cancelled"
+
+
+@test
+def streaming_blocks_order_image_text_and_sending_error() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        files = _make_files(tmp_path)
+        store = FakeStore()
+        telegram = FakeTelegram([[_update(1, "инструкция")]])
+
+        async def handler(message, history, state, selected_topic, clarification):
+            blocks = [
+                {"type": "image", "image_id": 101, "path": str(files["image"]), "description": "Шаг 1"},
+                {"type": "text", "content": "Откройте раздел документов."},
+                {"type": "text", "content": "Выберите нужный тип документа."},
+            ]
+            for event in _stream_events(blocks):
+                yield event
+
+        agent = FakeStreamAgent(handler)
+        settings = _settings(tmp_path, telegram_draft_interval_seconds=0.0)
+        app = _run_polling(settings, telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: sum(1 for x in telegram.sent if x[0] == "message") >= 2)
+            client.get("/health")
+        kinds = [x[0] for x in telegram.sent]
+        assert kinds == ["photo", "message", "message"], telegram.sent
+        assert telegram.sent[0][2] == "step_01.png", telegram.sent[0]
+        assert telegram.sent[1][2] == "Откройте раздел документов."
+        assert telegram.sent[2][2] == "Выберите нужный тип документа."
+        assert telegram.drafts, "черновики (sendMessageDraft) должны отправляться при стриминге"
+        draft_texts = [d[2] for d in telegram.drafts]
+        assert any("Откройте" in text for text in draft_texts), draft_texts
+        # черновики идут до финального сообщения соответствующего блока
+        assert len(telegram.drafts) >= 2
+
+
+@test
+def streaming_error_on_image_does_not_break_order() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        files = _make_files(tmp_path)
+        bad_image = tmp_path / "images" / "step_99.png"
+        bad_image.write_bytes(b"png")
+        store = FakeStore()
+        telegram = FakeTelegram([[_update(1, "инструкция")]], fail_on="step_99.png")
+
+        async def handler(message, history, state, selected_topic, clarification):
+            blocks = [
+                {"type": "image", "image_id": 101, "path": str(bad_image), "description": "Плохая"},
+                {"type": "text", "content": "После ошибки блок продолжает отправляться."},
+                {"type": "image", "image_id": 102, "path": str(files["image"]), "description": "Хорошая"},
+            ]
+            for event in _stream_events(blocks):
+                yield event
+
+        agent = FakeStreamAgent(handler)
+        app = _run_polling(_settings(tmp_path), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: any(x[0] == "photo" for x in telegram.sent))
+            _wait_until(lambda: sum(1 for x in telegram.sent if x[0] == "message") >= 1)
+            client.get("/health")
+        kinds = [x[0] for x in telegram.sent]
+        assert kinds == ["message", "photo"], telegram.sent
+        assert telegram.sent[1][2] == "step_01.png"
+
+
+@test
+def streaming_error_mid_text_finalizes_partial_and_continues() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        store = FakeStore()
+        telegram = FakeTelegram([[_update(1, "первый")], [_update(2, "второй")]])
+
+        async def handler(message, history, state, selected_topic, clarification):
+            if message == "первый":
+                yield {"type": "text_start"}
+                yield {"type": "text_delta", "text": "Начало ответа"}
+                raise AgentClientError("обрыв потока")
+            yield {"type": "text_start"}
+            yield {"type": "text_delta", "text": "Всё ок"}
+            yield {"type": "text_end", "text": "Всё ок"}
+            yield {"type": "result", "result": AgentResult(status="success", message="Всё ок").model_dump()}
+
+        agent = FakeStreamAgent(handler)
+        settings = _settings(tmp_path, telegram_draft_interval_seconds=0.0)
+        app = _run_polling(settings, telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: any(x[0] == "message" and x[2] == "Всё ок" for x in telegram.sent))
+            client.get("/health")
+        messages = [x[2] for x in telegram.sent if x[0] == "message"]
+        assert "Начало ответа" in messages, messages
+        assert messages[-1] == "Всё ок", messages
+
+
+@test
+def two_messages_during_clarification_processed_once_each() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        store = FakeStore()
+        telegram = FakeTelegram([[_update(1, "непонятно")]])
+
+        def handler(message, history, state):
+            if message == "непонятно":
+                return AgentResult(
+                    status="clarification", message="Уточните",
+                    topic_options=[TopicOption(**opt) for opt in CLARIFY_OPTIONS],
+                )
+            return AgentResult(status="success", message=f"Ответ: {message}")
+
+        agent = FakeAgent(handler, delay=0.15)
+        app = _run_polling(_settings(tmp_path), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: len(store.clarifications) == 1)
+            telegram.batches.append([
+                _update(2, "первое уточнение"),
+                _update(3, "второе уточнение"),
+            ])
+            _wait_until(lambda: len(agent.calls) >= 3)
+            time.sleep(0.15)
+            client.get("/health")
+        assert len(agent.calls) == 3, agent.calls
+        assert agent.calls[1][0] == "первое уточнение" and agent.calls[2][0] == "второе уточнение"
+        assert next(iter(store.clarifications.values()))["status"] == "cancelled"
+
+
+
+
+@test
+def follow_up_clarification_buttons_send_choice_as_text() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        store = FakeStore()
+        telegram = FakeTelegram([[_update(1, "Перемещение между складами")]])
+
+        async def handler(message, history, state, selected_topic, clarification):
+            if selected_topic is None and message == "Перемещение между складами":
+                yield {
+                    "type": "result",
+                    "result": AgentResult(
+                        status="clarification",
+                        message="Уточните, какой шаг вас интересует?",
+                        follow_up_options=["Открыть журнал", "Заполнить шапку"],
+                        state=AgentState(),
+                    ).model_dump(),
+                }
+                return
+            for event in _stream_events(
+                [{"type": "text", "content": f"Готовый ответ на: {message}"}],
+                state=AgentState(),
+            ):
+                yield event
+
+        agent = FakeStreamAgent(handler)
+        app = _run_polling(_settings(tmp_path), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: len(store.clarifications) == 1)
+            row = next(iter(store.clarifications.values()))
+            assert row["status"] == "active", row
+            markup = telegram.sent_markup[0][2]
+            buttons = [b for row_ in markup["inline_keyboard"] for b in row_]
+            assert [b["text"] for b in buttons] == ["Открыть журнал", "Заполнить шапку"], buttons
+            telegram.batches.append([_callback_update(10, buttons[0]["callback_data"], message_id=row["message_id"])])
+            _wait_until(lambda: len(agent.calls) >= 2 and len(telegram.sent) >= 2)
+            client.get("/health")
+        assert agent.calls[1][0] == "Открыть журнал", agent.calls[1]
+        assert agent.extra_calls[1]["selected_topic"] is None, agent.extra_calls[1]
+        assert row["status"] == "consumed", row
+        sent_texts = [entry[2] for entry in telegram.sent if entry[0] == "message"]
+        assert any("Готовый ответ на: Открыть журнал" in text for text in sent_texts), telegram.sent
+
+
+@test
+def success_answer_with_follow_up_options_gets_inline_keyboard() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        store = FakeStore()
+        telegram = FakeTelegram([[_update(1, "Перемещение между складами")]])
+
+        async def handler(message, history, state, selected_topic, clarification):
+            events = _stream_events([{"type": "text", "content": "Описание процесса. Уточните, какой шаг интересует?"}])
+            result = AgentResult.model_validate(events[-1]["result"])
+            result.follow_up_options = ["Шаг 1. Открыть журнал", "Шаг 2. Заполнить шапку"]
+            events[-1] = {"type": "result", "result": result.model_dump()}
+            for event in events:
+                yield event
+
+        agent = FakeStreamAgent(handler)
+        app = _run_polling(_settings(tmp_path), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: len(store.clarifications) == 1)
+            client.get("/health")
+        row = next(iter(store.clarifications.values()))
+        assert row["status"] == "active", row
+        assert telegram.edited_markups, telegram.edited_markups
+        chat_id, message_id, markup = telegram.edited_markups[-1]
+        buttons = [b for row_ in markup["inline_keyboard"] for b in row_]
+        assert [b["text"] for b in buttons] == ["Шаг 1. Открыть журнал", "Шаг 2. Заполнить шапку"], buttons
+        assert buttons[0]["callback_data"] == f"clr:{row['id']}:0", buttons
 
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):

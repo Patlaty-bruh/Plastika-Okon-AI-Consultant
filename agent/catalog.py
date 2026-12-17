@@ -84,3 +84,34 @@ def clear_process_catalog_cache() -> None:
         _cached = None
         _cached_key = None
         _cached_at = 0.0
+
+
+def load_process_step_options(
+    settings: Settings, process_id: int, *, limit: int = 5
+) -> list[str]:
+    """Короткие подписи шагов процесса для кнопок-подсказок (например, после overview-ответа)."""
+    try:
+        with KnowledgeStore(settings) as store:
+            tree = store.get_process_tree(process_id)
+    except Exception:  # noqa: BLE001 — подсказки не должны ломать ответ
+        log.warning("Не удалось загрузить шаги процесса %s", process_id, exc_info=True)
+        return []
+    options: list[str] = []
+    seen: set[str] = set()
+    for step in tree.get("steps", []):
+        title = str(step.get("title") or "").strip()
+        if not title:
+            continue
+        label = title if title.lower().startswith("шаг") else f"Шаг {step.get('order_number')}. {title}"
+        if len(label) > 80 or label.lower() in seen:
+            continue
+        seen.add(label.lower())
+        options.append(label)
+        if len(options) >= limit:
+            break
+    return options
+
+
+def process_step_options(settings: Settings, process_id: int, *, limit: int = 5) -> list[str]:
+    """То же, что `load_process_step_options` (публичный псевдоним для agent.py)."""
+    return load_process_step_options(settings, process_id, limit=limit)

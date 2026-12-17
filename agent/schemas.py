@@ -1,8 +1,8 @@
-"""Pydantic-схемы ядра агента: сообщения, состояние, план поиска, результат."""
+"""Pydantic-схемы ядра агента: сообщения, состояние, план поиска, блоки ответа, результат."""
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -48,57 +48,111 @@ class ProcessRef(BaseModel):
     title: str
 
 
-class SearchPlan(BaseModel):
-    """Результат первого вызова LLM: что и как искать."""
+class TopicOption(BaseModel):
+    """Вариант уточнения.
 
-    needs_rag: bool = False
-    needs_clarification: bool = False
-    clarification_question: str | None = None
-    reset_topic: bool = False
-    current_topic: CurrentTopic | None = None
+    process_id заполнен для темы-процесса из каталога (LLM №1);
+    process_id=None — текстовый вариант продолжения (кнопка-ответ на вопрос LLM №2).
+    """
+
+    process_id: int | None = None
+    title: str
+
+
+class SelectedTopic(BaseModel):
+    """Тема, выбранная пользователем кнопкой из предложенных вариантов."""
+
+    process_id: int
+    title: str
+
+
+class ClarificationContext(BaseModel):
+    """Контекст незавершённого уточнения (пользователь ответил текстом на уточняющий вопрос)."""
+
+    original_message: str
+    clarification_message: str | None = None
+    topic_options: list[TopicOption] = Field(default_factory=list)
+
+
+class SearchPlan(BaseModel):
+    """План поиска (результат первого вызова LLM)."""
+
     depth: Depth = "step"
-    # прикладывать ли к ответу исходный документ процесса (только вопрос о процессе в целом)
-    attach_document: bool = False
     process_id: int | None = None
     queries: list[str] = Field(default_factory=list)
+    # прикладывать ли к ответу исходный документ процесса (только вопрос о процессе в целом)
+    attach_document: bool = False
 
     @model_validator(mode="after")
     def _normalize(self) -> "SearchPlan":
-        if self.reset_topic:
-            self.current_topic = None
-            self.process_id = None
         if self.process_id is not None:
             if isinstance(self.process_id, bool) or self.process_id <= 0:
                 raise ValueError("process_id должен быть положительным целым числом или null")
-        if self.current_topic is not None:
-            self.current_topic.title = self.current_topic.title.strip()
-            if not self.current_topic.title:
-                raise ValueError("current_topic.title не может быть пустым")
-            if self.process_id is None and self.current_topic.process_id is not None:
-                self.process_id = self.current_topic.process_id
-        if self.needs_clarification:
-            question = (self.clarification_question or "").strip()
-            if not question:
-                raise ValueError("При needs_clarification=true обязателен clarification_question")
-            self.clarification_question = question
-            self.needs_rag = False
-            self.queries = []
-            self.attach_document = False
-            return self
-        self.clarification_question = None
-        if not self.needs_rag:
-            self.queries = []
-            self.attach_document = False
-            return self
-        cleaned = [q.strip() for q in self.queries if q and q.strip()]
-        if not cleaned:
-            raise ValueError("При needs_rag=true нужен хотя бы один непустой поисковый запрос")
-        self.queries = cleaned
+        self.queries = [q.strip() for q in self.queries if q and q.strip()]
         return self
 
 
+class AnalysisResponse(BaseModel):
+    """Ответ первого LLM-вызова: как обработать запрос."""
+
+    status: Literal["answer", "clarification", "no_rag"] = "answer"
+    clarification_message: str | None = None
+    topic_options: list[TopicOption] = Field(default_factory=list)
+    search_plan: SearchPlan | None = None
+
+    @model_validator(mode="after")
+    def _normalize(self) -> "AnalysisResponse":
+        if self.status == "clarification":
+            self.clarification_message = (self.clarification_message or "").strip()
+            self.search_plan = None
+        elif self.status == "no_rag":
+            self.clarification_message = None
+            self.topic_options = []
+            self.search_plan = None
+        else:
+            self.clarification_message = None
+            self.topic_options = []
+        if self.topic_options:
+            self.topic_options = self.topic_options[:5]
+        return self
+
+
+class TextBlock(BaseModel):
+    """Текстовый блок ответа."""
+
+    type: Literal["text"] = "text"
+    content: str
+
+
+class ImageBlock(BaseModel):
+    """Блок изображения ответа (ссылка на изображение из результатов RAG-поиска)."""
+
+    type: Literal["image"] = "image"
+    image_id: int
+
+
+ContentBlock = Annotated[TextBlock | ImageBlock, Field(discriminator="type")]
+
+
+class AgentResponse(BaseModel):
+    """Ответ второго LLM-вызова: упорядоченный список текстовых и графических блоков."""
+
+    status: Literal["success", "not_found", "clarification"] = "success"
+    content: list[ContentBlock] = Field(default_factory=list)
+    # варианты-кнопки для status="clarification" (короткие ответы пользователя)
+    options: list[str] = Field(default_factory=list)
+
+
+class ImageAsset(BaseModel):
+    """Метаданные изображения из ответа агента (для отправки backend'ом по image_id)."""
+
+    image_id: int
+    path: str
+    description: str | None = None
+
+
 class Attachment(BaseModel):
-    """Вложение к ответу агента: изображение или исходный документ."""
+    """Файл-вложение к ответу агента (исходный документ процесса)."""
 
     type: Literal["image", "file"]
     path: str
@@ -125,7 +179,14 @@ class AgentResult(BaseModel):
     """Результат обработки сообщения пользователя."""
 
     status: AgentStatus
-    message: str
+    # текстовый ответ для clarification / not_found (и сводка текстовых блоков для success)
+    message: str = ""
+    content: list[ContentBlock] = Field(default_factory=list)
+    topic_options: list[TopicOption] = Field(default_factory=list)
+    # варианты-кнопки уточняющего вопроса LLM №2 (продолжение текстом)
+    follow_up_options: list[str] = Field(default_factory=list)
+    images: list[ImageAsset] = Field(default_factory=list)
+    # исходные документы процесса (прикладываются только к вопросу о процессе в целом)
     attachments: list[Attachment] = Field(default_factory=list)
     state: AgentState = Field(default_factory=AgentState)
     metrics: AgentMetrics | None = None

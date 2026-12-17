@@ -1,13 +1,11 @@
-"""LLM №2: формирование текста ответа пользователю."""
+"""LLM №2: потоковое формирование структурированного ответа пользователю."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Sequence
 
 from agent import tracing
-from agent.analyzer import format_history, load_json_object
-from agent.errors import AgentLLMError
+from agent.analyzer import format_history
 from agent.executor import ExecutionResult, format_retrieved_materials
 from agent.llm import LLMClient
 from agent.prompts import (
@@ -24,24 +22,16 @@ DEFAULT_NOT_FOUND_ANSWER = (
     "Уточните формулировку или название операции в 1С."
 )
 
-
-@dataclass(frozen=True)
-class AnswerResult:
-    """Ответ LLM №2: найден ли ответ в документации и текст ответа пользователю."""
-
-    found: bool
-    text: str
+DEFAULT_CLARIFICATION_MESSAGE = "Уточните, пожалуйста, о каком процессе или операции в 1С идёт речь."
 
 
-async def generate_answer(
+def build_answer_prompt(
     message: str,
     history: Sequence[Message],
     plan: SearchPlan,
     execution: ExecutionResult,
-    *,
-    llm: LLMClient,
-) -> AnswerResult:
-    """Ответ по найденным материалам документации."""
+) -> tuple[str, str]:
+    """Системный и пользовательский промпты для LLM №2."""
     instruction = DEPTH_INSTRUCTIONS.get(plan.depth, DEPTH_INSTRUCTIONS["step"])
     system = ANSWER_SYSTEM.format(instruction=instruction)
     materials = format_retrieved_materials(execution)
@@ -51,36 +41,45 @@ async def generate_answer(
         depth=plan.depth,
         materials=materials,
     )
+    return system, user
+
+
+async def stream_answer_text(
+    message: str,
+    history: Sequence[Message],
+    plan: SearchPlan,
+    execution: ExecutionResult,
+    *,
+    llm: LLMClient,
+) -> AsyncIterator[str]:
+    """Поток текста JSON-ответа LLM №2 (сырые куски по мере генерации)."""
+    system, user = build_answer_prompt(message, history, plan, execution)
+    materials_chars = len(user)
     with tracing.span(
         "response_generator",
         input={
             "message": message,
             "depth": plan.depth,
             "history": [m.model_dump() for m in history],
-            "materials_chars": len(materials),
+            "materials_chars": materials_chars,
             "steps": len(execution.steps),
             "chunks": len(execution.chunks),
             "processes": len(execution.processes),
+            "images": len(execution.images),
         },
     ) as node:
-        raw = await llm.complete_json(system, user)
-        answer = parse_answer(raw)
-        node.update(output={"found": answer.found, "answer": answer.text})
-        return answer
-
-
-def parse_answer(raw_text: str) -> AnswerResult:
-    """Разобрать JSON-ответ LLM: `{"found": bool, "answer": "..."}`."""
-    payload = load_json_object(raw_text)
-    found = payload.get("found")
-    if not isinstance(found, bool):
-        raise AgentLLMError("В ответе LLM нет булева поля found")
-    text = str(payload.get("answer") or "").strip()
-    if not text:
-        if found:
-            raise AgentLLMError("LLM не вернула текст ответа")
-        text = DEFAULT_NOT_FOUND_ANSWER
-    return AnswerResult(found=found, text=text)
+        stream = getattr(llm, "stream_json", None)
+        parts: list[str] = []
+        if stream is not None:
+            async for chunk in stream(system, user):
+                if chunk:
+                    parts.append(chunk)
+                    yield chunk
+        else:  # заглушки без потокового API — отдаём ответ одним куском
+            raw = await llm.complete_json(system, user)
+            parts.append(raw)
+            yield raw
+        node.update(output={"raw_chars": sum(len(part) for part in parts)})
 
 
 async def generate_smalltalk_answer(
@@ -89,7 +88,7 @@ async def generate_smalltalk_answer(
     *,
     llm: LLMClient,
 ) -> str:
-    """Ответ без поиска по документации (RAG не требуется)."""
+    """Ответ на общий вопрос вне базы знаний (поиск не нужен)."""
     user = SMALLTALK_USER_TEMPLATE.format(
         history=format_history(history),
         message=message,
@@ -98,6 +97,6 @@ async def generate_smalltalk_answer(
         "smalltalk",
         input={"message": message, "history": [m.model_dump() for m in history]},
     ) as node:
-        answer = await llm.complete(SMALLTALK_SYSTEM, user)
+        answer = (await llm.complete(SMALLTALK_SYSTEM, user)).strip()
         node.update(output={"answer": answer})
         return answer

@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 import uuid
 from typing import Any
 
+from agent.schemas import SelectedTopic
 from backend.app.config import BackendSettings
 from backend.app.database.admin_store import AdminStore
 from backend.app.database.dialog import DialogStore
@@ -22,6 +24,13 @@ from backend.app.services.worker import IncomingMessage, MessageWorker
 log = logging.getLogger(__name__)
 
 UNSUPPORTED_REPLY = "Поддерживаются только текстовые сообщения. Напишите вопрос текстом."
+
+import re
+
+CALLBACK_RE = re.compile(r"^clr:([0-9a-f]{8}):(\d{1,2})$")
+CALLBACK_PATTERN = re.compile(r"^clr:([0-9a-f]{8}):(\d{1,2})$")
+STALE_CLARIFICATION_REPLY = "Уточнение уже неактуально."
+UNKNOWN_OPTION_REPLY = "Неизвестный вариант. Напишите вопрос заново."
 
 
 class TelegramPoller:
@@ -119,8 +128,21 @@ class TelegramPoller:
             return verdict
         return chat_id in env_allowed or user_id in env_allowed
 
+    async def _touch_user(self, user_id: int | None, sender: dict[str, Any]) -> tuple[str, str]:
+        user_name, username = _sender_info(sender, user_id)
+        if self._admin_store is not None and user_id is not None:
+            try:
+                await asyncio.to_thread(self._admin_store.touch_user, user_id, user_name, username)
+            except Exception:  # noqa: BLE001 — сбой таблицы не должен мешать ответу
+                log.exception("Не удалось обновить пользователя %s", user_id)
+        return user_name, username
+
     async def _handle_update(self, update: dict[str, Any]) -> None:
         update_id = update.get("update_id")
+        callback_query = update.get("callback_query")
+        if isinstance(callback_query, dict):
+            await self._handle_callback(update_id, callback_query)
+            return
         message = update.get("message")
         if not isinstance(update_id, int) or not isinstance(message, dict):
             log.info("Polling: обновление без message пропущено (update_id=%s)", update_id)
@@ -130,6 +152,7 @@ class TelegramPoller:
         if not isinstance(chat_id, int):
             log.warning("Polling: обновление %s без chat.id пропущено", update_id)
             return
+        chat_type = str(chat.get("type") or "private")
         received_at = utcnow()
         start_mono = time.monotonic()
         sender = message.get("from") if isinstance(message.get("from"), dict) else {}
@@ -151,11 +174,7 @@ class TelegramPoller:
             return
 
         user_name, username = _sender_info(sender, user_id)
-        if self._admin_store is not None and user_id is not None:
-            try:
-                await asyncio.to_thread(self._admin_store.touch_user, user_id, user_name, username)
-            except Exception:  # noqa: BLE001 — сбой таблицы не должен мешать ответу
-                log.exception("Не удалось обновить пользователя %s", user_id)
+        await self._track_user(user_id, user_name, username)
 
         record = RequestRecord(
             request_id=f"req_{uuid.uuid4().hex[:12]}",
@@ -179,6 +198,7 @@ class TelegramPoller:
                 user_id=user_id,
                 record=record,
                 queued_mono=time.monotonic(),
+                chat_type=chat_type,
             )
         )
         if queued:
@@ -188,21 +208,169 @@ class TelegramPoller:
                            finished_at=utcnow())
             )
         else:
-            log.error("Polling: сообщение update_id=%s не принято (очередь переполнена)", update_id)
-            record.stages.append(
-                make_stage("backend", "Очередь переполнена", time.monotonic() - start_mono,
-                           status="error", error="Очередь переполнена",
-                           started_at=received_at, finished_at=utcnow())
+            await self._handle_overflow(update_id, record, received_at)
+
+    async def _handle_overflow(
+        self, update_id: int | None, record: RequestRecord, received_at: Any
+    ) -> None:
+        log.error("Polling: сообщение update_id=%s не принято (очередь переполнена)", update_id)
+        record.stages.append(
+            make_stage("backend", "Очередь переполнена", 0.0,
+                       status="error", error="Очередь переполнена",
+                       started_at=received_at, finished_at=utcnow())
+        )
+        if self._admin_store is not None:
+            record.status = "error"
+            record.error = "Очередь переполнена"
+            record.finished_at = utcnow()
+            record.duration_sec = (record.finished_at - received_at).total_seconds()
+            try:
+                await asyncio.to_thread(self._admin_store.save_request, record.to_row())
+            except Exception:  # noqa: BLE001
+                log.exception("Не удалось сохранить запрос %s в журнал", record.request_id)
+
+    async def _track_user(self, user_id: int | None, user_name: str, username: str) -> None:
+        if self._admin_store is not None and user_id is not None:
+            try:
+                await asyncio.to_thread(self._admin_store.touch_user, user_id, user_name, username)
+            except Exception:  # noqa: BLE001 — сбой таблицы не должен мешать ответу
+                log.exception("Не удалось обновить пользователя %s", user_id)
+
+    async def _handle_callback(self, update_id: Any, callback_query: dict[str, Any]) -> None:
+        """Нажатие inline-кнопки выбора темы: атомарный выбор уточнения → очередь."""
+        callback_id = callback_query.get("id")
+        if not isinstance(callback_id, str) or not isinstance(update_id, int):
+            return
+        message = callback_query.get("message") if isinstance(callback_query.get("message"), dict) else {}
+        chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+        chat_id = chat.get("id")
+        if not isinstance(chat_id, int):
+            log.warning("Polling: callback без chat.id пропущен (update_id=%s)", update_id)
+            return
+        chat_type = str(chat.get("type") or "private")
+        callback_message_id = message.get("message_id")
+        sender = callback_query.get("from") if isinstance(callback_query.get("from"), dict) else {}
+        user_id = sender.get("id") if isinstance(sender.get("id"), int) else None
+
+        async def answer(text: str | None = None) -> None:
+            try:
+                await self._telegram.answer_callback_query(callback_id, text)
+            except TelegramError as exc:
+                log.warning("answerCallbackQuery не удался: %s", exc)
+
+        if not await self._is_allowed(chat_id, user_id):
+            log.warning(
+                "Callback отклонён: chat_id=%s user_id=%s отсутствуют в ALLOWED_CHAT_ID", chat_id, user_id
             )
-            if self._admin_store is not None:
-                record.status = "error"
-                record.error = "Очередь переполнена"
-                record.finished_at = utcnow()
-                record.duration_sec = (record.finished_at - received_at).total_seconds()
-                try:
-                    await asyncio.to_thread(self._admin_store.save_request, record.to_row())
-                except Exception:  # noqa: BLE001
-                    log.exception("Не удалось сохранить запрос %s в журнал", record.request_id)
+            await answer()
+            return
+        is_new = await asyncio.to_thread(self._store.register_update, update_id)
+        if not is_new:
+            log.info("Polling: update_id=%s уже обрабатывался — пропуск callback", update_id)
+            await answer()
+            return
+
+        data = callback_query.get("data")
+        match = CALLBACK_RE.match(data) if isinstance(data, str) else None
+        if match is None:
+            log.warning("Callback: некорректный идентификатор %r", data)
+            await answer("Уточнение уже неактуально.")
+            return
+        clarification_id, index_raw = match.group(1), match.group(2)
+        index = int(index_raw)
+
+        consume = getattr(self._store, "consume_clarification", None)
+        row = None
+        if consume is not None:
+            try:
+                row = await asyncio.to_thread(consume, clarification_id, chat_id)
+            except Exception:  # noqa: BLE001
+                log.exception("Не удалось забрать уточнение %s", clarification_id)
+        if row is None:
+            log.info("Callback: уточнение %s не найдено или уже обработано", clarification_id)
+            await answer("Уточнение уже неактуально.")
+            return
+        options = row.get("topic_options") if isinstance(row.get("topic_options"), list) else []
+        if index < 0 or index >= len(options):
+            log.warning("Callback: вариант %s вне диапазона (уточнение %s)", index, clarification_id)
+            await answer("Неизвестный вариант.")
+            return
+        option = options[index]
+        if not isinstance(option, dict) or not str(option.get("title") or "").strip():
+            log.warning("Callback: некорректный вариант %r", option)
+            await answer("Уточнение уже неактуально.")
+            return
+        option_title = str(option["title"]).strip()
+        # process_id=None — вариант-продолжение (ответ на вопрос LLM №2): отправляем текст
+        selected: SelectedTopic | None = None
+        if option.get("process_id") is not None:
+            try:
+                selected = SelectedTopic(
+                    process_id=int(option["process_id"]), title=option_title,
+                )
+            except (KeyError, TypeError, ValueError):
+                log.warning("Callback: некорректный вариант %r", option)
+                await answer("Уточнение уже неактуально.")
+                return
+
+        keyboard_message_id = row.get("message_id")
+        if not isinstance(keyboard_message_id, int):
+            keyboard_message_id = callback_message_id if isinstance(callback_message_id, int) else None
+        if keyboard_message_id is not None:
+            try:
+                await self._telegram.edit_message_reply_markup(chat_id, keyboard_message_id, None)
+            except (TelegramError, AttributeError) as exc:
+                log.warning("Callback: не удалось убрать клавиатуру %s: %s", keyboard_message_id, exc)
+        await answer()
+
+        received_at = utcnow()
+        start_mono = time.monotonic()
+        if selected is not None:
+            original_message = str(row.get("original_message") or selected.title)
+        else:
+            original_message = option_title
+        user_name, username = _sender_info(sender, user_id)
+        await self._track_user(user_id, user_name, username)
+        record = RequestRecord(
+            request_id=f"req_{uuid.uuid4().hex[:12]}",
+            chat_id=chat_id,
+            user_id=user_id,
+            user_name=user_name,
+            username=username,
+            message=original_message,
+            received_at=received_at,
+        )
+        stage_subtitle = (
+            f"Выбрана тема: {selected.title}" if selected is not None
+            else f"Выбран вариант: {option_title}"
+        )
+        record.stages.append(
+            make_stage("telegram_update", stage_subtitle,
+                       time.monotonic() - start_mono,
+                       started_at=received_at, finished_at=utcnow())
+        )
+        record.queued_at = utcnow()
+        queued = self._worker.enqueue(
+            IncomingMessage(
+                update_id=update_id,
+                chat_id=chat_id,
+                text=original_message,
+                user_id=user_id,
+                record=record,
+                queued_mono=time.monotonic(),
+                chat_type=chat_type,
+                selected_topic=selected.model_dump() if selected is not None else None,
+                from_callback=selected is not None,
+            )
+        )
+        if queued:
+            record.stages.append(
+                make_stage("backend", "Проверка доступа · request_id создан",
+                           time.monotonic() - start_mono, started_at=received_at,
+                           finished_at=utcnow())
+            )
+        else:
+            await self._handle_overflow(update_id, record, received_at)
 
     async def _reply(self, chat_id: int, text: str) -> None:
         try:

@@ -1,198 +1,278 @@
-"""LLM №1: анализ сообщения пользователя и построение `SearchPlan`."""
+"""Первый LLM-вызов: анализ запроса пользователя → `AnalysisResponse`.
+
+LLM выбирает одно из действий:
+    answer        — запрос понятен, есть `search_plan` (глубина, процесс, запросы поиска);
+    clarification — тема неоднозначна, предлагает варианты тем (`topic_options`) из каталога;
+    no_rag        — поиск по документации не нужен (приветствие, вопрос не про 1С и т.п.).
+
+LLM не придумывает процессы: все `process_id` из ответа сверяются с каталогом процессов из БД.
+"""
 
 from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Sequence
-from typing import Any
+import re
 
 from agent import tracing
-from agent.catalog import ProcessCatalog
-from agent.config import AgentSettings
 from agent.errors import AgentLLMError
+from agent.schemas import (
+    AgentState,
+    AnalysisResponse,
+    ClarificationContext,
+    CurrentTopic,
+    Message,
+    ProcessRef,
+    SearchPlan,
+    SelectedTopic,
+    TopicOption,
+)
 from agent.llm import LLMClient
-from agent.prompts import ANALYZER_REPAIR_TEMPLATE, ANALYZER_SYSTEM, ANALYZER_USER_TEMPLATE
-from agent.schemas import AgentState, Message, ProcessRef, SearchPlan
+from agent.prompts import (
+    ANALYZER_REPAIR_TEMPLATE,
+    ANALYZER_SYSTEM,
+    ANALYZER_USER_TEMPLATE,
+    CLARIFICATION_HINT,
+    SELECTED_TOPIC_HINT,
+)
+from agent.config import AgentSettings
 
 log = logging.getLogger(__name__)
 
 MAX_QUERIES = 3
+MAX_TOPIC_OPTIONS = 5
+DEFAULT_CLARIFICATION_MESSAGE = "Уточните, пожалуйста, о каком процессе или операции в 1С идёт речь?"
+JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 
 
-def format_history(history: Sequence[Message]) -> str:
-    """История диалога в виде текста «роль: сообщение»."""
+def format_history(history: list[Message]) -> str:
     if not history:
-        return "(история пуста)"
-    role_names = {"user": "Пользователь", "assistant": "Консультант", "system": "Система"}
-    return "\n".join(f"{role_names.get(m.role, m.role)}: {m.content}" for m in history)
+        return "(пусто)"
+    lines = []
+    for message in history:
+        role = "Пользователь" if message.role == "user" else "Ассистент"
+        lines.append(f"{role}: {message.content}")
+    return "\n".join(lines)
 
 
-def format_process_catalog(catalog: Sequence[ProcessRef]) -> str:
-    """Каталог процессов документации в виде «id — название»."""
+def format_process_catalog(catalog: list[ProcessRef]) -> str:
     if not catalog:
         return "(каталог пуст)"
-    return "\n".join(f"{ref.id} — {ref.title}" for ref in catalog)
+    return "\n".join(f"{process.id} — {process.title}" for process in catalog)
 
 
 def build_analyzer_user_prompt(
     message: str,
-    history: Sequence[Message],
-    state: AgentState,
-    catalog: Sequence[ProcessRef],
+    history: list[Message],
+    state: dict,
+    catalog: list[ProcessRef],
+    *,
+    selected_topic: SelectedTopic | None = None,
+    clarification: ClarificationContext | None = None,
 ) -> str:
+    selected_block = ""
+    if selected_topic is not None:
+        selected_block = SELECTED_TOPIC_HINT.format(
+            title=selected_topic.title, process_id=selected_topic.process_id
+        ) + "\n"
+    clarification_block = ""
+    if clarification is not None:
+        clarification_block = CLARIFICATION_HINT.format(
+            original_message=clarification.original_message,
+            clarification_message=clarification.clarification_message or "",
+        ) + "\n"
     return ANALYZER_USER_TEMPLATE.format(
-        state=json.dumps(state.to_dict(), ensure_ascii=False),
+        state=json.dumps(state, ensure_ascii=False),
         catalog=format_process_catalog(catalog),
         history=format_history(history),
+        selected_topic_block=selected_block,
+        clarification_block=clarification_block,
         message=message,
     )
 
 
-async def build_search_plan(
+def load_json_object(raw_text: str) -> dict:
+    """Достать JSON-объект из ответа LLM (снять markdown-ограждения, найти `{...}`)."""
+    text = (raw_text or "").strip()
+    if not text:
+        raise AgentLLMError("LLM вернула пустой ответ")
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.lower().startswith("json"):
+            text = text[4:]
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        match = JSON_OBJECT_RE.search(text)
+        if not match:
+            raise AgentLLMError("LLM вернула не JSON") from None
+        try:
+            payload = json.loads(match.group(0))
+        except json.JSONDecodeError as exc:
+            raise AgentLLMError(f"LLM вернула некорректный JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise AgentLLMError("LLM вернула JSON, но не объект")
+    return payload
+
+
+def _as_bool(value: object) -> bool:
+    return value if isinstance(value, bool) else False
+
+
+def _as_process_id(value: object, known: dict[int, str]) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value in known else None
+
+
+def _parse_depth(value: object) -> str:
+    depth = str(value or "step").strip().lower()
+    return depth if depth in ("overview", "step", "detail") else "step"
+
+
+def _parse_queries(raw: object, fallback_query: str | None) -> list[str]:
+    queries: list[str] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                queries.append(item.strip())
+    queries = queries[:MAX_QUERIES]
+    if not queries and fallback_query and fallback_query.strip():
+        queries = [fallback_query.strip()]
+    return queries
+
+
+def _parse_topic_options(raw: object, known: dict[int, str]) -> list[TopicOption]:
+    options: list[TopicOption] = []
+    seen: set[int] = set()
+    if not isinstance(raw, list):
+        return options
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        process_id = _as_process_id(item.get("process_id"), known)
+        if process_id is None or process_id in seen:
+            continue
+        seen.add(process_id)
+        # название берём из каталога, а не из ответа LLM
+        options.append(TopicOption(process_id=process_id, title=known[process_id]))
+        if len(options) >= MAX_TOPIC_OPTIONS:
+            break
+    return options
+
+
+def parse_analysis(
+    raw_text: str,
+    catalog: list[ProcessRef],
+    *,
+    selected_topic: SelectedTopic | None = None,
+    fallback_query: str | None = None,
+) -> AnalysisResponse:
+    """Разобрать и нормализовать ответ LLM №1; `AgentLLMError` → повтор с repair-шаблоном."""
+    data = load_json_object(raw_text)
+    known = {process.id: process.title for process in catalog}
+    fallback = fallback_query if fallback_query is not None else ""
+
+    status = str(data.get("status") or "").strip().lower()
+    if selected_topic is not None:
+        # пользователь уже выбрал тему кнопкой — принудительно идём в поиск по ней
+        status = "answer"
+        plan_raw = data.get("search_plan")
+        plan_raw = dict(plan_raw) if isinstance(plan_raw, dict) else {}
+        plan_raw["process_id"] = selected_topic.process_id
+        data = {**data, "search_plan": plan_raw}
+    if status not in ("answer", "clarification", "no_rag"):
+        raise AgentLLMError(f"LLM вернула неизвестный статус анализа: {status!r}")
+
+    if status == "no_rag":
+        return AnalysisResponse(status="no_rag")
+
+    if status == "clarification":
+        options = _parse_topic_options(data.get("topic_options"), known)
+        message = str(data.get("clarification_message") or "").strip()
+        if options:
+            return AnalysisResponse(
+                status="clarification",
+                clarification_message=message or DEFAULT_CLARIFICATION_MESSAGE,
+                topic_options=options,
+            )
+        # вариантов нет — показывать кнопки нечего, переходим к обычному поиску
+        log.info("Анализ: clarification без валидных topic_options → поиск по запросу пользователя")
+        return AnalysisResponse(
+            status="answer",
+            search_plan=SearchPlan(depth="step", process_id=None, queries=_parse_queries(None, fallback or message)),
+        )
+
+    plan_raw = data.get("search_plan")
+    plan_raw = plan_raw if isinstance(plan_raw, dict) else {}
+    process_id = _as_process_id(plan_raw.get("process_id"), known)
+    if selected_topic is not None:
+        process_id = selected_topic.process_id
+    queries = _parse_queries(plan_raw.get("queries"), fallback or None)
+    if not queries:
+        raise AgentLLMError("LLM вернула answer без поисковых запросов")
+    plan = SearchPlan(
+        depth=_parse_depth(plan_raw.get("depth")),
+        process_id=process_id,
+        queries=queries,
+        attach_document=_as_bool(plan_raw.get("attach_document")),
+    )
+    return AnalysisResponse(status="answer", search_plan=plan)
+
+
+async def build_analysis(
     message: str,
-    history: Sequence[Message],
-    state: AgentState,
+    history: list[Message],
+    state: AgentState | CurrentTopic | None,
     *,
     llm: LLMClient,
     settings: AgentSettings,
-    process_catalog: ProcessCatalog,
-) -> SearchPlan:
-    """Запросить у LLM план поиска и провалидировать его; при ошибке — одна попытка исправления."""
-    catalog = process_catalog()
-    base_prompt = build_analyzer_user_prompt(message, history, state, catalog)
+    process_catalog: list[ProcessRef],
+    selected_topic: SelectedTopic | None = None,
+    clarification: ClarificationContext | None = None,
+) -> AnalysisResponse:
+    """Вызвать LLM №1 и вернуть нормализованный `AnalysisResponse`."""
+    if state is None:
+        state_dict = {"current_topic": None}
+    elif isinstance(state, AgentState):
+        state_dict = state.model_dump()
+    else:
+        state_dict = {"current_topic": state.model_dump()}
+    user_prompt = build_analyzer_user_prompt(
+        message,
+        history,
+        state_dict,
+        process_catalog,
+        selected_topic=selected_topic,
+        clarification=clarification,
+    )
     with tracing.span(
         "analyzer",
         input={
             "message": message,
             "history": [m.model_dump() for m in history],
-            "state": state.to_dict(),
-            "catalog_size": len(catalog),
+            "state": state_dict,
+            "catalog_size": len(process_catalog),
+            "selected_topic": selected_topic.model_dump() if selected_topic else None,
+            "clarification": clarification.model_dump() if clarification else None,
         },
         metadata={"llm_model": settings.llm_model},
     ) as node:
-        raw = await llm.complete_json(ANALYZER_SYSTEM, base_prompt)
         try:
-            plan = parse_search_plan(raw, catalog)
-        except AgentLLMError as first_error:
-            log.warning("План поиска не прошёл проверку: %s — повторяю запрос", first_error)
-            repair_prompt = ANALYZER_REPAIR_TEMPLATE.format(base=base_prompt, error=first_error)
-            raw_retry = await llm.complete_json(ANALYZER_SYSTEM, repair_prompt)
-            plan = parse_search_plan(raw_retry, catalog)
-        node.update(output={"plan": plan.model_dump()})
-        return plan
-
-
-def parse_search_plan(raw_text: str, catalog: Sequence[ProcessRef]) -> SearchPlan:
-    """Распарсить ответ LLM в `SearchPlan` и привести его к реальному каталогу процессов."""
-    payload = load_json_object(raw_text)
-    normalized = _normalize_payload(payload, catalog)
-    try:
-        plan = SearchPlan.model_validate(normalized)
-    except Exception as exc:  # noqa: BLE001 — ошибка валидации ответа LLM
-        raise AgentLLMError(f"Некорректный план поиска от LLM: {exc}") from exc
-    plan.queries = plan.queries[:MAX_QUERIES]
-    return plan
-
-
-def load_json_object(raw_text: str) -> dict[str, Any]:
-    """Достать JSON-объект из ответа LLM (допускаются markdown-обёртки и текст вокруг)."""
-    text = raw_text.strip()
-    if text.startswith("```"):
-        text = text.strip("`")
-        if text.lower().startswith("json"):
-            text = text[4:]
-        text = text.strip()
-    start, end = text.find("{"), text.rfind("}")
-    if start != -1 and end > start:
-        text = text[start : end + 1]
-    try:
-        payload = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise AgentLLMError(f"LLM вернула не JSON: {exc}") from exc
-    if not isinstance(payload, dict):
-        raise AgentLLMError("LLM вернула JSON не в виде объекта")
-    return payload
-
-
-def _normalize_payload(payload: dict[str, Any], catalog: Sequence[ProcessRef]) -> dict[str, Any]:
-    """Проверить process_id по каталогу и согласовать тему с процессом."""
-    known = {ref.id: ref.title for ref in catalog}
-    data = dict(payload)
-
-    reset_topic = _as_bool(data.get("reset_topic"))
-    data["reset_topic"] = reset_topic
-
-    process_id = _as_int_or_none(data.get("process_id"))
-    if process_id is not None and process_id not in known:
-        log.warning("LLM выбрала несуществующий process_id=%s — игнорирую", process_id)
-        process_id = None
-
-    topic = None if reset_topic else _normalize_topic(data.get("current_topic"), known)
-    if topic is None and not reset_topic and process_id is not None:
-        topic = {"title": known[process_id], "process_id": process_id}
-    if process_id is None and topic is not None:
-        process_id = topic["process_id"]
-
-    data["current_topic"] = topic
-    data["process_id"] = process_id
-    data["depth"] = str(data.get("depth") or "step").strip().lower()
-    data["attach_document"] = _as_bool(data.get("attach_document"))
-    return data
-
-
-def _normalize_topic(raw_topic: Any, known: dict[int, str]) -> dict[str, Any] | None:
-    """Согласовать тему диалога с каталогом процессов; вернуть None, если темы нет.
-
-    Если LLM назвала тему, но не указала её процесс (или указала процесс другого названия),
-    тема привязывается к процессу из каталога по названию, а не к произвольному process_id.
-    """
-    if not isinstance(raw_topic, dict):
-        raw_topic = {}
-
-    title = str(raw_topic.get("title") or "").strip()
-    topic_process_id = _as_int_or_none(raw_topic.get("process_id"))
-    if topic_process_id is not None and topic_process_id not in known:
-        log.warning("LLM указала несуществующий process_id темы=%s — игнорирую", topic_process_id)
-        topic_process_id = None
-    if title:
-        catalog_process_id = _find_process_id_by_title(known, title)
-        if catalog_process_id is not None:
-            if topic_process_id is not None and topic_process_id != catalog_process_id:
-                log.warning(
-                    "process_id темы=%s не соответствует названию «%s» — беру process_id=%s из каталога",
-                    topic_process_id,
-                    title,
-                    catalog_process_id,
+            raw = await llm.complete_json(ANALYZER_SYSTEM, user_prompt)
+            try:
+                analysis = parse_analysis(
+                    raw, process_catalog, selected_topic=selected_topic, fallback_query=message
                 )
-            topic_process_id = catalog_process_id
-    if not title and topic_process_id is not None:
-        title = known[topic_process_id]
-    if not title:
-        return None
-    return {"title": title, "process_id": topic_process_id}
-
-
-def _as_bool(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        return value.strip().lower() in {"true", "1", "yes", "да"}
-    return bool(value)
-
-
-def _as_int_or_none(value: Any) -> int | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _find_process_id_by_title(known: dict[int, str], title: str) -> int | None:
-    normalized = " ".join(title.lower().split())
-    for process_id, process_title in known.items():
-        if " ".join(process_title.lower().split()) == normalized:
-            return process_id
-    return None
+            except AgentLLMError as first_error:
+                log.warning("Анализ: ответ LLM не прошёл проверку (%s), повтор", first_error)
+                repaired = ANALYZER_REPAIR_TEMPLATE.format(base=user_prompt, error=first_error)
+                raw = await llm.complete_json(ANALYZER_SYSTEM, repaired)
+                analysis = parse_analysis(
+                    raw, process_catalog, selected_topic=selected_topic, fallback_query=message
+                )
+        except AgentLLMError as exc:
+            node.update(output={"error": str(exc)})
+            raise
+        node.update(output={"analysis": analysis.model_dump()})
+        return analysis

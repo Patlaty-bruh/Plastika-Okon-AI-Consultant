@@ -1,7 +1,7 @@
 """Хранилище истории и state Telegram-диалогов.
 
-Отдельные служебные таблицы (`telegram_chats`, `telegram_messages`, `telegram_updates`);
-таблицы базы знаний (`processes`, `steps`, `chunks`, `images`) не меняются.
+Отдельные служебные таблицы (`telegram_chats`, `telegram_messages`, `telegram_updates`,
+`telegram_clarifications`); таблицы базы знаний (`processes`, `steps`, `chunks`, `images`) не меняются.
 """
 
 from __future__ import annotations
@@ -40,7 +40,27 @@ CREATE TABLE IF NOT EXISTS telegram_updates (
     update_id   BIGINT PRIMARY KEY,
     received_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS telegram_clarifications (
+    id                    TEXT PRIMARY KEY,
+    chat_id               BIGINT NOT NULL,
+    message_id            BIGINT,
+    original_message      TEXT NOT NULL,
+    clarification_message TEXT NOT NULL DEFAULT '',
+    topic_options         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    status                TEXT NOT NULL DEFAULT 'active'
+                          CHECK (status IN ('active', 'consumed', 'cancelled')),
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    closed_at             TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_telegram_clarifications_chat
+    ON telegram_clarifications (chat_id, status, created_at DESC);
 """
+
+_CLARIFICATION_COLUMNS = (
+    "id, chat_id, message_id, original_message, clarification_message, topic_options, status, created_at"
+)
 
 
 def wait_for_database(settings: BackendSettings, *, timeout: float | None = None, interval: float = 2.0) -> None:
@@ -61,7 +81,7 @@ def wait_for_database(settings: BackendSettings, *, timeout: float | None = None
 
 
 class DialogStore:
-    """История сообщений, state и обработанные update_id по chat_id в PostgreSQL."""
+    """История сообщений, state, обработанные update_id и ожидающие уточнения по chat_id."""
 
     def __init__(self, settings: BackendSettings) -> None:
         self._settings = settings
@@ -119,3 +139,97 @@ class DialogStore:
                     "ON CONFLICT (chat_id) DO UPDATE SET state = EXCLUDED.state, updated_at = now()",
                     (chat_id, Jsonb(state)),
                 )
+
+    def save_assistant(self, chat_id: int, assistant_message: str, state: dict[str, Any]) -> None:
+        """Сохранить только ответ ассистента (продолжение после выбора темы кнопкой)."""
+        with self._connect() as conn:
+            with conn.transaction():
+                conn.execute(
+                    "INSERT INTO telegram_messages (chat_id, role, content) VALUES (%s, 'assistant', %s)",
+                    (chat_id, assistant_message),
+                )
+                conn.execute(
+                    "INSERT INTO telegram_chats (chat_id, state, updated_at) VALUES (%s, %s, now()) "
+                    "ON CONFLICT (chat_id) DO UPDATE SET state = EXCLUDED.state, updated_at = now()",
+                    (chat_id, Jsonb(state)),
+                )
+
+    # --- ожидающие уточнения темы ---
+
+    def create_clarification(
+        self,
+        clarification_id: str,
+        chat_id: int,
+        message_id: int | None,
+        original_message: str,
+        clarification_message: str,
+        topic_options: list[dict[str, Any]],
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO telegram_clarifications "
+                "(id, chat_id, message_id, original_message, clarification_message, topic_options) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                (
+                    clarification_id,
+                    chat_id,
+                    message_id,
+                    original_message,
+                    clarification_message,
+                    Jsonb(topic_options),
+                ),
+            )
+
+    def set_clarification_message_id(self, clarification_id: str, message_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE telegram_clarifications SET message_id = %s WHERE id = %s",
+                (message_id, clarification_id),
+            )
+
+    def cancel_clarification(self, clarification_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE telegram_clarifications SET status = 'cancelled', closed_at = now() "
+                "WHERE id = %s AND status = 'active'",
+                (clarification_id,),
+            )
+
+    def cancel_pending_clarifications(self, chat_id: int) -> list[dict[str, Any]]:
+        """Атомарно отменить все активные уточнения чата; вернуть отменённые (свежие первыми)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "UPDATE telegram_clarifications SET status = 'cancelled', closed_at = now() "
+                "WHERE chat_id = %s AND status = 'active' "
+                "  AND created_at > now() - make_interval(secs => %s) "
+                f"RETURNING {_CLARIFICATION_COLUMNS}",
+                (chat_id, self._settings.clarification_ttl_seconds),
+            ).fetchall()
+        items = [_clarification_row(row) for row in rows]
+        items.sort(key=lambda item: item["created_at"] or "", reverse=True)
+        return items
+
+    def consume_clarification(self, clarification_id: str, chat_id: int) -> dict[str, Any] | None:
+        """Атомарно забрать активное уточнение; None — не найдено, чужое, устарело или уже использовано."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "UPDATE telegram_clarifications SET status = 'consumed', closed_at = now() "
+                "WHERE id = %s AND chat_id = %s AND status = 'active' "
+                "  AND created_at > now() - make_interval(secs => %s) "
+                f"RETURNING {_CLARIFICATION_COLUMNS}",
+                (clarification_id, chat_id, self._settings.clarification_ttl_seconds),
+            ).fetchone()
+        return _clarification_row(row) if row else None
+
+
+def _clarification_row(row: tuple[Any, ...]) -> dict[str, Any]:
+    return {
+        "id": row[0],
+        "chat_id": row[1],
+        "message_id": row[2],
+        "original_message": row[3],
+        "clarification_message": row[4],
+        "topic_options": list(row[5] or []),
+        "status": row[6],
+        "created_at": row[7].isoformat() if hasattr(row[7], "isoformat") else row[7],
+    }

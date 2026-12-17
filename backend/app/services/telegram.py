@@ -1,10 +1,12 @@
-"""Клиент Telegram Bot API (httpx, без SDK): getUpdates / sendMessage / sendPhoto / sendDocument.
+"""Клиент Telegram Bot API (httpx, без SDK): getUpdates / sendMessage / sendMessageDraft /
+sendPhoto / sendDocument / inline-клавиатуры / callback_query.
 
 URL запросов содержит токен бота — в логи попадают только имена методов и описания ошибок.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -52,8 +54,46 @@ class TelegramClient:
             raise TelegramError(f"Telegram {method}: {description}")
         return payload.get("result")
 
-    async def send_message(self, chat_id: int, text: str) -> None:
-        await self._call("sendMessage", data={"chat_id": str(chat_id), "text": text[:MESSAGE_LIMIT]})
+    async def send_message(
+        self, chat_id: int, text: str, *, reply_markup: dict[str, Any] | None = None
+    ) -> int | None:
+        data = {"chat_id": str(chat_id), "text": text[:MESSAGE_LIMIT]}
+        if reply_markup is not None:
+            data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+        result = await self._call("sendMessage", data=data)
+        if isinstance(result, dict) and isinstance(result.get("message_id"), int):
+            return result["message_id"]
+        return None
+
+    async def send_message_draft(self, chat_id: int, draft_id: int, text: str) -> None:
+        """Промежуточный черновик (стриминг текста). Поддерживается в приватных чатах."""
+        await self._call(
+            "sendMessageDraft",
+            data={
+                "chat_id": str(chat_id),
+                "draft_id": str(draft_id),
+                "text": text[:MESSAGE_LIMIT],
+            },
+        )
+
+    async def edit_message_reply_markup(
+        self, chat_id: int, message_id: int, reply_markup: dict[str, Any] | None = None
+    ) -> None:
+        markup = reply_markup if reply_markup is not None else {"inline_keyboard": []}
+        await self._call(
+            "editMessageReplyMarkup",
+            data={
+                "chat_id": str(chat_id),
+                "message_id": str(message_id),
+                "reply_markup": json.dumps(markup, ensure_ascii=False),
+            },
+        )
+
+    async def answer_callback_query(self, callback_query_id: str, text: str | None = None) -> None:
+        data = {"callback_query_id": callback_query_id}
+        if text:
+            data["text"] = text[:200]
+        await self._call("answerCallbackQuery", data=data)
 
     async def send_photo(self, chat_id: int, file_path: Path, caption: str | None = None) -> None:
         data = {"chat_id": str(chat_id)}
@@ -72,7 +112,10 @@ class TelegramClient:
     # --- long polling ---
     async def get_updates(self, offset: int | None, timeout: int) -> list[dict[str, Any]]:
         """getUpdates: long polling с подтверждением через offset (update_id + 1)."""
-        data = {"timeout": str(timeout), "allowed_updates": '["message"]'}
+        data = {
+            "timeout": str(timeout),
+            "allowed_updates": json.dumps(["message", "callback_query"]),
+        }
         if offset is not None:
             data["offset"] = str(offset)
         # ждём ответ дольше, чем длится сам long polling

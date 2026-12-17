@@ -1,4 +1,4 @@
-"""HTTP-интерфейс RAG-агента: `POST /process`, `GET /health`.
+"""HTTP-интерфейс RAG-агента: `POST /process`, `POST /process/stream`, `GET /health`.
 
 Сервис не хранит историю и состояние диалога: backend передаёт их в каждом запросе
 и получает обновлённое состояние обратно. Логики Telegram здесь нет.
@@ -7,17 +7,26 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from agent import tracing
 from agent.agent import DocAgent, warmup
 from agent.errors import AgentError
-from agent.schemas import AgentResult, AgentState, Message
+from agent.schemas import (
+    AgentResult,
+    AgentState,
+    ClarificationContext,
+    Message,
+    SelectedTopic,
+)
 from rag1c.config import Settings
 from rag1c.retrieval import RetrievalError
 
@@ -35,6 +44,8 @@ class ProcessRequest(BaseModel):
     message: str = Field(min_length=1)
     history: list[Message] = Field(default_factory=list)
     state: AgentState | None = None
+    selected_topic: SelectedTopic | None = None
+    clarification: ClarificationContext | None = None
 
 
 def setup_logging(level: str) -> None:
@@ -88,19 +99,26 @@ def build_app(agent: DocAgent | None = None, settings: Settings | None = None) -
 
     app = FastAPI(title="RAG-агент по документации 1С:ERP", lifespan=lifespan)
 
+    def _check_api_key(x_api_key: str | None) -> None:
+        expected = getattr(app.state.settings, "admin_api_key_value", None)
+        if expected and x_api_key != expected:
+            raise HTTPException(status_code=401, detail="Неверный или отсутствующий API Key")
+
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
     @app.post("/process", response_model=AgentResult)
     async def process(request: ProcessRequest, x_api_key: str | None = Header(default=None)) -> AgentResult:
-        expected = getattr(app.state.settings, "admin_api_key_value", None)
-        if expected and x_api_key != expected:
-            raise HTTPException(status_code=401, detail="Неверный или отсутствующий API Key")
+        _check_api_key(x_api_key)
         doc_agent: DocAgent = app.state.agent
         try:
             return await doc_agent.process_message(
-                request.message, history=request.history, state=request.state
+                request.message,
+                history=request.history,
+                state=request.state,
+                selected_topic=request.selected_topic,
+                clarification=request.clarification,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -110,6 +128,65 @@ def build_app(agent: DocAgent | None = None, settings: Settings | None = None) -
         except RetrievalError as exc:
             log.exception("Ошибка поиска по базе знаний")
             raise HTTPException(status_code=503, detail=f"Ошибка поиска: {exc}") from exc
+
+    @app.post("/process/stream")
+    async def process_stream(
+        request: ProcessRequest, x_api_key: str | None = Header(default=None)
+    ) -> StreamingResponse:
+        _check_api_key(x_api_key)
+        doc_agent: DocAgent = app.state.agent
+
+        async def event_stream() -> AsyncIterator[str]:
+            try:
+                streamer = getattr(doc_agent, "process_message_stream", None)
+                if streamer is not None:
+                    async for event in streamer(
+                        request.message,
+                        history=request.history,
+                        state=request.state,
+                        selected_topic=request.selected_topic,
+                        clarification=request.clarification,
+                    ):
+                        if event.get("type") == "result" and hasattr(event.get("result"), "model_dump"):
+                            event = {**event, "result": event["result"].model_dump()}
+                        yield json.dumps(event, ensure_ascii=False) + "\n"
+                else:
+                    result: AgentResult = await doc_agent.process_message(
+                        request.message,
+                        history=request.history,
+                        state=request.state,
+                        selected_topic=request.selected_topic,
+                        clarification=request.clarification,
+                    )
+                    yield json.dumps({"type": "result", "result": result.model_dump()}, ensure_ascii=False) + "\n"
+            except ValueError as exc:
+                yield json.dumps(
+                    {"type": "error", "code": 422, "message": str(exc)}, ensure_ascii=False
+                ) + "\n"
+            except RetrievalError as exc:
+                log.exception("Ошибка поиска по базе знаний")
+                yield json.dumps(
+                    {"type": "error", "code": 503, "message": f"Ошибка поиска: {exc}"},
+                    ensure_ascii=False,
+                ) + "\n"
+            except AgentError as exc:
+                log.exception("Ошибка агента")
+                yield json.dumps(
+                    {"type": "error", "code": 502, "message": f"Ошибка агента: {exc}"},
+                    ensure_ascii=False,
+                ) + "\n"
+            except Exception as exc:  # noqa: BLE001
+                log.exception("Необработанная ошибка агента")
+                yield json.dumps(
+                    {"type": "error", "code": 500, "message": f"Внутренняя ошибка агента: {exc}"},
+                    ensure_ascii=False,
+                ) + "\n"
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     return app
 
