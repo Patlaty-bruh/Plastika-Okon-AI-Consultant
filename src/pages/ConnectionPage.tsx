@@ -24,7 +24,7 @@ function validate(settings: ConnectionSettings): FieldErrors {
   const errors: FieldErrors = {};
   const url = settings.apiUrl.trim();
   if (!url) {
-    errors.apiUrl = 'Укажите адрес API.';
+    // Пустой адрес — тот же origin, что и админ-панель (Docker: nginx проксирует /api/).
   } else {
     try {
       const parsed = new URL(url);
@@ -32,13 +32,15 @@ function validate(settings: ConnectionSettings): FieldErrors {
         errors.apiUrl = 'Адрес должен начинаться с http:// или https://';
       }
     } catch {
-      errors.apiUrl = 'Некорректный адрес. Пример: http://host.docker.internal';
+      errors.apiUrl = 'Некорректный адрес. Пример: http://localhost';
     }
   }
   const portValue = settings.port.trim();
-  const portNumber = Number(portValue);
-  if (!portValue || !Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65535) {
-    errors.port = 'Порт — целое число от 1 до 65535.';
+  if (portValue) {
+    const portNumber = Number(portValue);
+    if (!Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65535) {
+      errors.port = 'Порт — целое число от 1 до 65535.';
+    }
   }
   return errors;
 }
@@ -49,7 +51,6 @@ export function ConnectionPage() {
 
   const [apiUrl, setApiUrl] = useState(initial.settings.apiUrl);
   const [port, setPort] = useState(initial.settings.port);
-  const [apiKey, setApiKey] = useState(initial.settings.apiKey);
   const [autoconnect, setAutoconnect] = useState(initial.autoconnect);
 
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
@@ -64,9 +65,8 @@ export function ConnectionPage() {
     (): ConnectionSettings => ({
       apiUrl: apiUrl.trim(),
       port: port.trim(),
-      apiKey: apiKey.trim(),
     }),
-    [apiUrl, port, apiKey],
+    [apiUrl, port],
   );
 
   const runCheck = useCallback(
@@ -125,13 +125,13 @@ export function ConnectionPage() {
 
   return (
     <div className="page">
-      <PageHeader title="Подключение" subtitle="Настройка соединения с Backend бота" />
+      <PageHeader title="Подключение" subtitle="Настройка соединения с Backend админ-панели" />
 
       <div className="connection-grid">
         <section className="connection-card card">
           <h2 className="connection-card-title">Параметры подключения</h2>
           <p className="connection-card-subtitle">
-            Укажи адрес Backend, к которому должна подключаться админ-панель.
+            Укажите адрес API админ-панели (FastAPI).
           </p>
 
           <div className="form-stack">
@@ -144,7 +144,7 @@ export function ConnectionPage() {
                 className={`input${fieldErrors.apiUrl ? ' invalid' : ''}`}
                 value={apiUrl}
                 onChange={(event) => setApiUrl(event.target.value)}
-                placeholder={defaultConnectionSettings().apiUrl}
+                placeholder="http://localhost (пусто — тот же сервер, что и панель)"
                 autoComplete="off"
               />
               {fieldErrors.apiUrl ? <div className="field-error">{fieldErrors.apiUrl}</div> : null}
@@ -164,25 +164,6 @@ export function ConnectionPage() {
                 autoComplete="off"
               />
               {fieldErrors.port ? <div className="field-error">{fieldErrors.port}</div> : null}
-            </div>
-
-            <div className="field">
-              <label className="field-label" htmlFor="conn-api-key">
-                API Key
-              </label>
-              <input
-                id="conn-api-key"
-                className="input"
-                type="password"
-                value={apiKey}
-                onChange={(event) => setApiKey(event.target.value)}
-                placeholder="••••••••••••"
-                autoComplete="new-password"
-              />
-              <div className="field-hint">
-                Ключ хранится только в этом браузере (localStorage), передаётся в заголовке
-                X-API-Key и не попадает в исходники и логи.
-              </div>
             </div>
 
             <div className="check-row">
@@ -241,9 +222,11 @@ export function ConnectionPage() {
           <div>
             <div className="hint-block-title">Локальный запуск</div>
             <p className="hint-text">
-              Если бот запущен на этом же ноутбуке в Docker, используй:
+              Если админ-панель запущена локально (npm run dev), Backend админ-панели доступен по адресу
+              http://localhost:8080. В Docker (http://localhost:8081) оставь поля пустыми — панель
+              обращается к тому же серверу.
             </p>
-            <pre className="code-block">http://host.docker.internal:8000</pre>
+            <pre className="code-block">http://localhost:8080</pre>
           </div>
 
           <hr className="hint-divider" />
@@ -251,8 +234,8 @@ export function ConnectionPage() {
           <div>
             <div className="hint-block-title">Удалённый сервер</div>
             <p className="hint-text">
-              Укажи доступный адрес сервера и порт Backend. Для удалённого подключения используй
-              HTTPS или VPN.
+              Укажи доступный адрес сервера и порт Backend. Адрес API бота (8000) здесь указывать не нужно.
+              Для удалённого подключения используй HTTPS или VPN.
             </p>
           </div>
 

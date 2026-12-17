@@ -79,7 +79,7 @@ export function TracesPage() {
 
   const openOpik = () => {
     if (!opikUrl) {
-      showToast('Ссылка на трассировку Opik ещё не загружена.', 'error');
+      showToast('Трассировка Opik для этого запроса недоступна.', 'error');
       return;
     }
     window.open(opikUrl, '_blank', 'noopener,noreferrer');
@@ -219,8 +219,9 @@ export function TracesPage() {
                   Открыть трассировку в Opik <Icon name="external" size={14} />
                 </button>
                 <div className="opik-meta">
-                  Trace ID: {trace.opikTraceId} · Tokens: {formatNumber(trace.tokensIn)} in /{' '}
-                  {formatNumber(trace.tokensOut)} out
+                  {trace.opikTraceId
+                    ? `Trace ID: ${trace.opikTraceId} · Tokens: ${formatNumber(trace.tokensIn)} in / ${formatNumber(trace.tokensOut)} out`
+                    : 'Трассировка Opik для этого запроса не найдена'}
                 </div>
               </div>
             </>

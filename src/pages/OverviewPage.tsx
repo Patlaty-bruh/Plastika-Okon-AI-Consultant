@@ -224,32 +224,39 @@ export function OverviewPage() {
                 })}
               </div>
               <div className="resource-rows">
-                <div className="resource-row">
-                  <span className="resource-name">CPU</span>
-                  <div className="resource-bar">
-                    <span style={{ width: `${Math.min(100, monitoring.data.cpu.percent)}%` }} />
+                {monitoring.data.cpu ? (
+                  <div className="resource-row">
+                    <span className="resource-name">CPU</span>
+                    <div className="resource-bar">
+                      <span style={{ width: `${Math.min(100, monitoring.data.cpu.percent)}%` }} />
+                    </div>
+                    <span className="resource-value">
+                      {formatResourceValue(
+                        monitoring.data.cpu.used,
+                        monitoring.data.cpu.total,
+                        monitoring.data.cpu.unit,
+                      )}
+                    </span>
                   </div>
-                  <span className="resource-value">
-                    {formatResourceValue(
-                      monitoring.data.cpu.used,
-                      monitoring.data.cpu.total,
-                      monitoring.data.cpu.unit,
-                    )}
-                  </span>
-                </div>
-                <div className="resource-row">
-                  <span className="resource-name">RAM</span>
-                  <div className="resource-bar">
-                    <span style={{ width: `${Math.min(100, monitoring.data.ram.percent)}%` }} />
+                ) : null}
+                {monitoring.data.ram ? (
+                  <div className="resource-row">
+                    <span className="resource-name">RAM</span>
+                    <div className="resource-bar">
+                      <span style={{ width: `${Math.min(100, monitoring.data.ram.percent)}%` }} />
+                    </div>
+                    <span className="resource-value">
+                      {formatResourceValue(
+                        monitoring.data.ram.used,
+                        monitoring.data.ram.total,
+                        monitoring.data.ram.unit,
+                      )}
+                    </span>
                   </div>
-                  <span className="resource-value">
-                    {formatResourceValue(
-                      monitoring.data.ram.used,
-                      monitoring.data.ram.total,
-                      monitoring.data.ram.unit,
-                    )}
-                  </span>
-                </div>
+                ) : null}
+                {!monitoring.data.cpu && !monitoring.data.ram ? (
+                  <div className="queue-label">Метрики CPU/RAM недоступны</div>
+                ) : null}
               </div>
             </>
           ) : null}

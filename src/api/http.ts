@@ -21,10 +21,8 @@ export interface RequestConfig {
   signal?: AbortSignal;
 }
 
-/** Транспорт API: либо реальный HTTP, либо Mock API. Сервисы о разнице не знают. */
+/** Транспорт API: реальный HTTP к Backend админ-панели. */
 export type Transport = <T>(config: RequestConfig) => Promise<T>;
-
-export const API_KEY_HEADER = 'X-API-Key';
 
 /**
  * Собирает базовый URL из полей «API URL» и «Порт».
@@ -32,8 +30,12 @@ export const API_KEY_HEADER = 'X-API-Key';
  */
 export function buildBaseUrl(apiUrl: string, port: string): string {
   const raw = apiUrl.trim();
-  if (!raw) {
-    throw new ApiError('Укажите API URL в разделе «Подключение».');
+  if (!raw || raw === 'same-origin' || raw === '/') {
+    const trimmed = port.trim();
+    if (trimmed && window.location.port !== trimmed) {
+      return `${window.location.protocol}//${window.location.hostname}:${trimmed}`;
+    }
+    return window.location.origin;
   }
   let parsed: URL;
   try {
@@ -72,6 +74,7 @@ function statusToMessage(status: number): string {
   if (status === 401 || status === 403) {
     return 'Доступ запрещён. Проверьте API Key в разделе «Подключение».';
   }
+  if (status === 503) return 'Сервис временно недоступен. Попробуйте позже.';
   if (status === 404) return 'Запрошенный ресурс не найден.';
   if (status >= 500) return `Сервер вернул ошибку ${status}. Попробуйте позже.`;
   return `Запрос отклонён сервером (HTTP ${status}).`;
@@ -86,8 +89,6 @@ export function createHttpTransport(getSettings: () => ConnectionSettings): Tran
 
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (config.body !== undefined) headers['Content-Type'] = 'application/json';
-    const apiKey = settings.apiKey.trim();
-    if (apiKey) headers[API_KEY_HEADER] = apiKey;
 
     let response: Response;
     try {
@@ -105,7 +106,14 @@ export function createHttpTransport(getSettings: () => ConnectionSettings): Tran
     }
 
     if (!response.ok) {
-      throw new ApiError(statusToMessage(response.status), response.status);
+      let detail = '';
+      try {
+        const payload = (await response.json()) as { detail?: unknown };
+        if (typeof payload?.detail === 'string') detail = payload.detail;
+      } catch {
+        // тело не JSON — используем стандартное сообщение по статусу
+      }
+      throw new ApiError(detail || statusToMessage(response.status), response.status);
     }
 
     if (response.status === 204) return undefined as T;

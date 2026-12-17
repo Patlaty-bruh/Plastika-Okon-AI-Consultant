@@ -1,0 +1,5 @@
+# Backend админ-панели: FastAPI + httpx. Без БД и без зависимостей бота.
+fastapi==0.128.0
+uvicorn==0.41.0
+httpx==0.29.0
+pydantic-settings==2.16.3

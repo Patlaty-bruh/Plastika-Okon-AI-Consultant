@@ -354,6 +354,11 @@ textarea {
   border-color: rgba(242, 85, 90, 0.7);
 }
 
+.input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .select {
   appearance: none;
   padding-right: 32px;
@@ -819,6 +824,13 @@ textarea {
   padding: 6px;
   box-shadow: var(--shadow);
   z-index: 30;
+}
+
+/* Меню поверх страницы: порталом в body, чтобы не обрезалось таблицей */
+.menu-popover-fixed {
+  position: fixed;
+  z-index: 1200;
+  min-width: 200px;
 }
 
 .menu-item {

@@ -1,23 +1,11 @@
-import { appConfig } from '../config/env';
 import { loadConnectionState } from '../config/connectionSettings';
 import { createHttpTransport, type RequestConfig, type Transport } from './http';
-import { createMockTransport } from './mock/mockTransport';
 
 /**
- * Единый API-клиент. В режиме mock запросы уходят в Mock API (in-memory),
- * в режиме real — на настоящий Backend (адрес и ключ берутся из настроек подключения).
+ * Единый API-клиент. Запросы уходят на Backend админ-панели (FastAPI),
+ * адрес и API Key берутся из настроек подключения (раздел «Подключение»).
  */
-function createTransport(): Transport {
-  if (appConfig.apiMode === 'real') {
-    return createHttpTransport(() => loadConnectionState().settings);
-  }
-  return createMockTransport({
-    delayMs: appConfig.mockDelayMs,
-    forceError: appConfig.mockForceError,
-  });
-}
-
-const transport: Transport = createTransport();
+const transport: Transport = createHttpTransport(() => loadConnectionState().settings);
 
 export const apiClient = {
   request<T>(config: RequestConfig): Promise<T> {
@@ -37,5 +25,3 @@ export const apiClient = {
     return transport<T>({ method: 'PATCH', path, body, signal: options?.signal });
   },
 };
-
-export const isMockMode = appConfig.apiMode === 'mock';

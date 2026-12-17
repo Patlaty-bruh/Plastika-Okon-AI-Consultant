@@ -29,7 +29,8 @@ export function formatPercent(value: number, digits = 1): string {
 }
 
 /** 18.42 → «$ 18.42» (как в макете), 0.014 → «$ 0.014». */
-export function formatUsd(value: number): string {
+export function formatUsd(value: number | null | undefined): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return '—';
   const digits = value !== 0 && Math.abs(value) < 0.1 ? 3 : 2;
   return `$ ${value.toFixed(digits)}`;
 }

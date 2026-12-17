@@ -11,8 +11,8 @@ export function AppLayout() {
     let cancelled = false;
     connectionService
       .checkHealth()
-      .then(() => {
-        if (!cancelled) setOnline(true);
+      .then((health) => {
+        if (!cancelled) setOnline(health.status !== 'down');
       })
       .catch(() => {
         if (!cancelled) setOnline(false);

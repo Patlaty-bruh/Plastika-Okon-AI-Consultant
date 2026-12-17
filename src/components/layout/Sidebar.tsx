@@ -13,6 +13,7 @@ const NAV: NavEntry[] = [
   { to: '/', label: 'Обзор', icon: 'overview', end: true },
   { to: '/users', label: 'Пользователи', icon: 'users' },
   { to: '/traces', label: 'Трассировка', icon: 'trace' },
+  { to: '/errors', label: 'Ошибки', icon: 'alert' },
   { to: '/connection', label: 'Подключение', icon: 'connection' },
 ];
 

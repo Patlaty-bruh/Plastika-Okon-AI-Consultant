@@ -3,6 +3,7 @@ import type {
   AdminUser,
   UserRequestsResponse,
   UserStatus,
+  UpdateUserPayload,
   UsersListQuery,
   UsersListResponse,
 } from '../../types/api';
@@ -25,6 +26,13 @@ export const usersService = {
 
   add(payload: AddUserPayload): Promise<AdminUser> {
     return apiClient.post<AdminUser>('/api/admin/users', payload);
+  },
+
+  update(id: string, payload: UpdateUserPayload): Promise<AdminUser> {
+    return apiClient.patch<AdminUser>(
+      `/api/admin/users/${encodeURIComponent(id)}`,
+      payload,
+    );
   },
 
   setStatus(id: string, status: UserStatus): Promise<AdminUser> {

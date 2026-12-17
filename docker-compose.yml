@@ -1,18 +1,45 @@
+# Админ-панель RAG-бота: frontend (nginx) + Backend админ-панели (FastAPI).
+# Backend админ-панели обращается к Backend бота (BOT_BACKEND_URL) по его административному API.
+# Запуск: docker compose up -d --build
+name: consultant_admin
+
 services:
+  admin-backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: consultant-admin-backend
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # По умолчанию — Backend бота, запущенный в Docker на этом же хосте.
+      BOT_BACKEND_URL: ${BOT_BACKEND_DOCKER_URL:-http://host.docker.internal:8000}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks: [admin]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
   admin:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: consultant-admin-panel
+    restart: unless-stopped
+    depends_on:
+      admin-backend:
+        condition: service_healthy
+    environment:
+      # Пусто — обращения к API идут на тот же адрес, что и панель (nginx проксирует /api/).
+      ADMIN_API_URL: ${ADMIN_API_URL:-}
+      ADMIN_API_PORT: ${ADMIN_API_PORT:-}
     ports:
       # Наружу только loopback: админ-панель не должна попадать в открытый интернет.
       - "127.0.0.1:${ADMIN_PORT:-8081}:80"
-    environment:
-      ADMIN_API_MODE: ${ADMIN_API_MODE:-mock}
-      ADMIN_API_URL: ${ADMIN_API_URL:-http://host.docker.internal}
-      ADMIN_API_PORT: ${ADMIN_API_PORT:-8000}
-      ADMIN_MOCK_DELAY_MS: ${ADMIN_MOCK_DELAY_MS:-450}
-      ADMIN_MOCK_FORCE_ERROR: ${ADMIN_MOCK_FORCE_ERROR:-false}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    restart: unless-stopped
+    networks: [admin]
+
+networks:
+  admin: {}

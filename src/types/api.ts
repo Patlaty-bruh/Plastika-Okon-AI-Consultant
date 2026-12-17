@@ -3,8 +3,6 @@
  * Все даты — ISO-строки; время в секундах — number.
  */
 
-export type ApiMode = 'mock' | 'real';
-
 /** Период статистики на странице «Обзор». */
 export type DashboardPeriod = 'today' | '7d' | '30d';
 
@@ -41,10 +39,10 @@ export interface DashboardActivity {
 
 export interface DashboardCosts {
   periodLabel: string;
-  totalCostUsd: number;
+  totalCostUsd: number | null;
   inputTokens: number;
   outputTokens: number;
-  avgCostPerRequestUsd: number;
+  avgCostPerRequestUsd: number | null;
 }
 
 export type ServiceKey = 'backend' | 'rag_agent' | 'database' | 'opik';
@@ -78,8 +76,8 @@ export interface ActiveUser {
 }
 
 export interface DashboardMonitoring {
-  cpu: ResourceUsage;
-  ram: ResourceUsage;
+  cpu: ResourceUsage | null;
+  ram: ResourceUsage | null;
   services: ServiceStatus[];
   queue: QueueStats;
   topUsers: ActiveUser[];
@@ -118,6 +116,11 @@ export interface AddUserPayload {
   telegramId: string;
   name?: string;
   username?: string;
+}
+
+export interface UpdateUserPayload {
+  name: string;
+  username: string;
 }
 
 export interface UpdateUserStatusPayload {
@@ -205,9 +208,37 @@ export interface HealthResponse {
   version?: string;
   checkedAt: string;
   latencyMs: number;
+  /** Причина недоступности Backend бота (если status = down). */
+  detail?: string;
 }
 
 export interface ServicesHealthResponse {
   services: ServiceStatus[];
   checkedAt: string;
+}
+
+// ---------- Ошибки ----------
+
+export interface ErrorItem {
+  requestId: string;
+  component: string;
+  title: string;
+  message: string;
+  createdAt: string;
+  stageTitle?: string;
+}
+
+export interface ErrorsListQuery {
+  component?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface ErrorsListResponse {
+  items: ErrorItem[];
+  total: number;
+  page: number;
+  pageSize: number;
 }
