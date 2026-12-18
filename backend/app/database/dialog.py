@@ -30,11 +30,16 @@ CREATE TABLE IF NOT EXISTS telegram_messages (
     chat_id    BIGINT NOT NULL,
     role       TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
     content    TEXT NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    cleared_at TIMESTAMPTZ
 );
 
 CREATE INDEX IF NOT EXISTS idx_telegram_messages_chat
     ON telegram_messages (chat_id, id);
+
+-- Мягкая очистка контекста (/clearcontext): старые сообщения остаются для аудита,
+-- но load_dialog их больше не видит.
+ALTER TABLE telegram_messages ADD COLUMN IF NOT EXISTS cleared_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS telegram_updates (
     update_id   BIGINT PRIMARY KEY,
@@ -109,7 +114,7 @@ class DialogStore:
             rows = conn.execute(
                 "SELECT role, content FROM ("
                 "  SELECT id, role, content FROM telegram_messages "
-                "  WHERE chat_id = %s ORDER BY id DESC LIMIT %s"
+                "  WHERE chat_id = %s AND cleared_at IS NULL ORDER BY id DESC LIMIT %s"
                 ") last_messages ORDER BY id",
                 (chat_id, limit),
             ).fetchall()
@@ -119,6 +124,34 @@ class DialogStore:
         history = [Message(role=role, content=content) for role, content in rows]
         state = dict(state_row[0]) if state_row and isinstance(state_row[0], dict) else {}
         return history, state
+
+    def clear_dialog(self, chat_id: int) -> int:
+        """Очистить контекст диалога: мягко скрыть сообщения и сбросить state.
+
+        Строки `telegram_messages` не удаляются (остаются для аудита), но получают
+        `cleared_at` и больше не попадают в историю агента. Активные уточнения
+        отменяются. Возвращает число скрытых сообщений.
+        """
+        with self._connect() as conn:
+            with conn.transaction():
+                cursor = conn.execute(
+                    "UPDATE telegram_messages SET cleared_at = now() "
+                    "WHERE chat_id = %s AND cleared_at IS NULL",
+                    (chat_id,),
+                )
+                cleared = cursor.rowcount or 0
+                conn.execute(
+                    "INSERT INTO telegram_chats (chat_id, state, updated_at) "
+                    "VALUES (%s, '{}'::jsonb, now()) "
+                    "ON CONFLICT (chat_id) DO UPDATE SET state = '{}'::jsonb, updated_at = now()",
+                    (chat_id,),
+                )
+                conn.execute(
+                    "UPDATE telegram_clarifications SET status = 'cancelled', closed_at = now() "
+                    "WHERE chat_id = %s AND status = 'active'",
+                    (chat_id,),
+                )
+        return cleared
 
     def save_turn(
         self, chat_id: int, user_message: str, assistant_message: str, state: dict[str, Any]

@@ -31,6 +31,23 @@ from backend.app.services.telegram import TelegramClient, TelegramError
 log = logging.getLogger(__name__)
 
 ERROR_REPLY = "Не удалось обработать сообщение. Попробуйте повторить вопрос позже."
+START_REPLY = (
+    "Здравствуйте! Я консультант по работе в 1С:ERP — помогу с вопросами по программе "
+    "и внутренним инструкциям. Чем могу помочь?"
+)
+CLEAR_CONTEXT_REPLY = "Контекст диалога очищен. Можете задать новый вопрос."
+CLEAR_CONTEXT_ERROR_REPLY = "Не удалось очистить контекст диалога. Попробуйте позже."
+HANDLED_COMMANDS = ("start", "clearcontext")
+
+
+def parse_command(text: str) -> str | None:
+    """Вернуть поддерживаемую команду из сообщения (`/start`, `/clearcontext@Bot`)."""
+    stripped = (text or "").strip()
+    if not stripped.startswith("/"):
+        return None
+    token = stripped.split(None, 1)[0][1:]
+    command = token.split("@", 1)[0].lower()
+    return command if command in HANDLED_COMMANDS else None
 
 
 @dataclass(slots=True)
@@ -297,6 +314,11 @@ class MessageWorker:
                 )
             )
 
+        command = parse_command(item.text)
+        if command is not None:
+            await self._handle_command(item, record, command)
+            return
+
         history, state = await asyncio.to_thread(
             self._store.load_dialog, item.chat_id, self._settings.history_limit
         )
@@ -310,6 +332,45 @@ class MessageWorker:
             await self._handle_streaming(item, history, state, clarification, record, agent_started)
         else:
             await self._handle_legacy(item, history, state, clarification, record, agent_started)
+
+    async def _handle_command(
+        self, item: IncomingMessage, record: RequestRecord | None, command: str
+    ) -> None:
+        """Обработать служебную команду без вызова RAG-агента.
+
+        Команда проходит через очередь (порядок сообщений сохраняется) и попадает
+        в request_log для админ-панели, но не сохраняется в историю диалога.
+        """
+        if not item.from_callback:
+            await self._cancel_pending_clarifications(item)
+
+        clear_error: str | None = None
+        if command == "clearcontext":
+            clear = getattr(self._store, "clear_dialog", None)
+            if clear is None:
+                clear_error = "хранилище не поддерживает очистку истории"
+            else:
+                try:
+                    cleared = await asyncio.to_thread(clear, item.chat_id)
+                    log.info("Контекст диалога очищен chat_id=%s (сообщений: %s)", item.chat_id, cleared)
+                except Exception as exc:  # noqa: BLE001 — ошибка БД не должна ронять consumer
+                    log.exception("Не удалось очистить контекст chat_id=%s", item.chat_id)
+                    clear_error = str(exc)
+            reply = CLEAR_CONTEXT_ERROR_REPLY if clear_error else CLEAR_CONTEXT_REPLY
+        else:
+            reply = START_REPLY
+
+        send_sec, send_error = await self._send_text(item.chat_id, reply)
+        error = clear_error or send_error
+        if record is not None:
+            record.attachments_count = 0
+            record.stages.append(self._send_stage(send_sec, send_error))
+            await self._finalize(
+                record,
+                status="error" if error else "success",
+                agent_status="command",
+                error=error,
+            )
 
     async def _cancel_pending_clarifications(
         self, item: IncomingMessage

@@ -48,7 +48,9 @@ from backend.app.main import create_app  # noqa: E402
 from backend.app.services.agent_client import AgentClient, AgentClientError  # noqa: E402
 from backend.app.services.polling import UNSUPPORTED_REPLY  # noqa: E402
 from backend.app.services.telegram import TelegramError  # noqa: E402
-from backend.app.services.worker import ERROR_REPLY, BlockSender  # noqa: E402
+from backend.app.services.worker import (  # noqa: E402
+    CLEAR_CONTEXT_REPLY, ERROR_REPLY, START_REPLY, BlockSender,
+)
 
 TESTS = []
 CHAT_ID = 42
@@ -66,6 +68,7 @@ def test(func):
 class FakeStore:
     def __init__(self) -> None:
         self.messages: list[tuple[int, str, str]] = []
+        self.archived_messages: list[tuple[int, str, str]] = []
         self.states: dict[int, dict] = {}
         self.updates: set[int] = set()
         self.schema_inits = 0
@@ -96,6 +99,22 @@ class FakeStore:
     def save_assistant(self, chat_id: int, assistant_message: str, state: dict) -> None:
         self.messages.append((chat_id, "assistant", assistant_message))
         self.states[chat_id] = copy.deepcopy(state)
+
+    def clear_dialog(self, chat_id: int) -> int:
+        kept: list[tuple[int, str, str]] = []
+        cleared = 0
+        for row in self.messages:
+            if row[0] == chat_id:
+                self.archived_messages.append(row)
+                cleared += 1
+            else:
+                kept.append(row)
+        self.messages = kept
+        self.states[chat_id] = {}
+        for row in self.clarifications.values():
+            if row["chat_id"] == chat_id and row["status"] == "active":
+                row["status"] = "cancelled"
+        return cleared
 
     # --- ожидающие уточнения ---
 
@@ -759,6 +778,16 @@ def dialog_store_persists_in_postgres() -> None:
         history, loaded_state = DialogStore(settings).load_dialog(chat_id, 20)
         assert [(m.role, m.content) for m in history] == [("user", "вопрос"), ("assistant", "ответ")]
         assert loaded_state == state
+        assert store.clear_dialog(chat_id) == 2
+        cleared_history, cleared_state = DialogStore(settings).load_dialog(chat_id, 20)
+        assert cleared_history == [] and cleared_state == {}
+        with psycopg.connect(**settings.db_conninfo) as conn:
+            archived = conn.execute(
+                "SELECT count(*) FROM telegram_messages "
+                "WHERE chat_id = %s AND cleared_at IS NOT NULL",
+                (chat_id,),
+            ).fetchone()[0]
+        assert archived == 2, archived
     finally:
         with psycopg.connect(**settings.db_conninfo) as conn:
             conn.execute("DELETE FROM telegram_messages WHERE chat_id = %s", (chat_id,))
@@ -1313,6 +1342,50 @@ def streaming_sends_document_attachments_after_text_without_duplicate_images() -
         assert telegram.sent[0][2] == "step_01.png", telegram.sent[0]
         assert telegram.sent[1][2] == "Откройте раздел документов.", telegram.sent[1]
         assert telegram.sent[2] == ("document", CHAT_ID, "Инструкция.docx", "Инструкция"), telegram.sent[2]
+
+
+@test
+def start_command_sends_greeting_without_agent() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        store = FakeStore()
+        store.states[CHAT_ID] = {"current_topic": {"title": "Тема", "process_id": 4}}
+        telegram = FakeTelegram([[_update(1, "/start@PlasikaOkonbot")]])
+        agent = FakeAgent()
+        app = _run_polling(_settings(Path(tmp)), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: any(x[0] == "message" for x in telegram.sent))
+            client.get("/health")
+        assert agent.calls == [], agent.calls
+        assert telegram.sent == [("message", CHAT_ID, START_REPLY)], telegram.sent
+        assert store.messages == [], store.messages
+        assert store.states[CHAT_ID] == {"current_topic": {"title": "Тема", "process_id": 4}}
+
+
+@test
+def clearcontext_command_clears_context_but_keeps_archive() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        store = FakeStore()
+        telegram = FakeTelegram([[_update(1, "вопрос")], [_update(2, "/clearcontext")]])
+
+        async def handler(message, history, state, selected_topic, clarification):
+            state = AgentState(current_topic=CurrentTopic(title="Тема", process_id=4))
+            for event in _stream_events([{"type": "text", "content": "Ответ"}], state=state):
+                yield event
+
+        agent = FakeStreamAgent(handler)
+        app = _run_polling(_settings(Path(tmp)), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: any(x[0] == "message" and x[2] == "Ответ" for x in telegram.sent))
+            _wait_until(
+                lambda: any(x[0] == "message" and x[2] == CLEAR_CONTEXT_REPLY for x in telegram.sent)
+            )
+            client.get("/health")
+        assert len(agent.calls) == 1, agent.calls
+        assert store.messages == [], store.messages
+        assert store.states[CHAT_ID] == {}, store.states
+        assert store.archived_messages == [
+            (CHAT_ID, "user", "вопрос"), (CHAT_ID, "assistant", "Ответ")
+        ], store.archived_messages
 
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
