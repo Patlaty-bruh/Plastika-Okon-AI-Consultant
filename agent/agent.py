@@ -647,7 +647,7 @@ def _asks_clarification(content: Sequence[ContentBlock]) -> bool:
     return tail.endswith("?") or "уточните" in tail
 
 
-def _step_options(execution: ExecutionResult, limit: int = 5) -> list[str]:
+def _step_options(execution: ExecutionResult, limit: int = 10) -> list[str]:
     """Запасные кнопки-варианты из шагов текущего результата (если LLM не указала варианты)."""
     if len(execution.steps) < 2:
         return []

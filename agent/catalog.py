@@ -87,7 +87,7 @@ def clear_process_catalog_cache() -> None:
 
 
 def load_process_step_options(
-    settings: Settings, process_id: int, *, limit: int = 5
+    settings: Settings, process_id: int, *, limit: int = 10
 ) -> list[str]:
     """Короткие подписи шагов процесса для кнопок-подсказок (например, после overview-ответа)."""
     try:
@@ -112,6 +112,6 @@ def load_process_step_options(
     return options
 
 
-def process_step_options(settings: Settings, process_id: int, *, limit: int = 5) -> list[str]:
+def process_step_options(settings: Settings, process_id: int, *, limit: int = 10) -> list[str]:
     """То же, что `load_process_step_options` (публичный псевдоним для agent.py)."""
     return load_process_step_options(settings, process_id, limit=limit)

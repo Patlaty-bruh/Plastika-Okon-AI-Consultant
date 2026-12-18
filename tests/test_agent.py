@@ -590,6 +590,18 @@ def hidden_history_limit_passed_to_analyzer() -> None:
 
 
 @test
+def buttons_limit_is_ten() -> None:
+    from agent.validation import validate_agent_response
+    response = AgentResponse(
+        status="clarification",
+        content=[TextBlock(content="Уточните")],
+        options=[f"Вариант {i}" for i in range(12)],
+    )
+    validated = validate_agent_response(response, {})
+    assert validated.options == [f"Вариант {i}" for i in range(10)], validated.options
+
+
+@test
 def stream_parser_handles_chunk_boundaries_and_escapes() -> None:
     raw = _answer([
         {"type": "text", "content": 'Строка с "кавычками" и \\путь\\n'}

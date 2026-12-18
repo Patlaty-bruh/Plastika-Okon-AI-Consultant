@@ -41,7 +41,7 @@ from agent.state import trim_history
 log = logging.getLogger(__name__)
 
 MAX_QUERIES = 3
-MAX_TOPIC_OPTIONS = 5
+MAX_TOPIC_OPTIONS = 10
 DEFAULT_CLARIFICATION_MESSAGE = "Уточните, пожалуйста, о каком процессе или операции в 1С идёт речь?"
 JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 

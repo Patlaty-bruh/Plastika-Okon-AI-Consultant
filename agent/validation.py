@@ -138,7 +138,7 @@ def validate_agent_response(
                 continue
             seen.add(option.lower())
             options.append(option)
-            if len(options) >= 5:
+            if len(options) >= 10:
                 break
 
     cleaned_response = AgentResponse(status=response.status, content=cleaned, options=options)

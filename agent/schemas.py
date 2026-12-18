@@ -117,7 +117,7 @@ class AnalysisResponse(BaseModel):
             self.topic_options = []
             self.answer = None
         if self.topic_options:
-            self.topic_options = self.topic_options[:5]
+            self.topic_options = self.topic_options[:10]
         return self
 
 
