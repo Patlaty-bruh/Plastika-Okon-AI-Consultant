@@ -7,6 +7,7 @@ ANALYZER_SYSTEM = """Ты — аналитик запросов консульт
 и верни ТОЛЬКО JSON-объект (без пояснений и без markdown) строго такой структуры:
 {
   "status": "answer" | "clarification" | "no_rag",
+  "answer": "строка" | null,
   "clarification_message": "строка" | null,
   "topic_options": [{"process_id": число, "title": "строка"}, ...],
   "search_plan": {
@@ -30,6 +31,8 @@ ANALYZER_SYSTEM = """Ты — аналитик запросов консульт
    * Если уверенного набора вариантов нет — задай открытый уточняющий вопрос, а topic_options = [].
 3. "no_rag" — поиск по документации не нужен: приветствие, благодарность, вопрос не про 1С:ERP.
    search_plan = null, topic_options = [], clarification_message = null.
+   * answer — готовый короткий ответ пользователю на русском (1–2 предложения, дружелюбно и по существу).
+   * Для статусов "answer" и "clarification" поле answer = null.
 
 Правила:
 - НЕ придумывай процессы и их process_id. Указывай только id и названия из каталога процессов ниже.

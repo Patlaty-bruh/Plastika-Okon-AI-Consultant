@@ -279,8 +279,10 @@ class DocAgent:
 
         answer_history = self._trim_answer_history(hist)
         if analysis.status == "no_rag":
-            async with asyncio.timeout_at(call_timeout):
-                answer = await generate_smalltalk_answer(text, answer_history, llm=self._llm)
+            answer = (analysis.answer or "").strip()
+            if not answer:
+                async with asyncio.timeout_at(call_timeout):
+                    answer = await generate_smalltalk_answer(text, answer_history, llm=self._llm)
             answer = answer.strip() or DEFAULT_NOT_FOUND_ANSWER
             yield {"type": "text_start"}
             yield {"type": "text_delta", "text": answer}

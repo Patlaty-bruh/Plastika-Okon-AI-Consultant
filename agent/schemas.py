@@ -99,19 +99,23 @@ class AnalysisResponse(BaseModel):
     clarification_message: str | None = None
     topic_options: list[TopicOption] = Field(default_factory=list)
     search_plan: SearchPlan | None = None
+    answer: str | None = None
 
     @model_validator(mode="after")
     def _normalize(self) -> "AnalysisResponse":
         if self.status == "clarification":
             self.clarification_message = (self.clarification_message or "").strip()
             self.search_plan = None
+            self.answer = None
         elif self.status == "no_rag":
             self.clarification_message = None
             self.topic_options = []
             self.search_plan = None
+            self.answer = (self.answer or "").strip() or None
         else:
             self.clarification_message = None
             self.topic_options = []
+            self.answer = None
         if self.topic_options:
             self.topic_options = self.topic_options[:5]
         return self

@@ -186,7 +186,9 @@ def parse_analysis(
         raise AgentLLMError(f"LLM вернула неизвестный статус анализа: {status!r}")
 
     if status == "no_rag":
-        return AnalysisResponse(status="no_rag")
+        answer = data.get("answer")
+        answer = answer.strip() if isinstance(answer, str) else None
+        return AnalysisResponse(status="no_rag", answer=answer or None)
 
     if status == "clarification":
         options = _parse_topic_options(data.get("topic_options"), known)

@@ -536,6 +536,28 @@ def analyzer_invalid_json_retried_once() -> None:
 
 
 @test
+def analyzer_smalltalk_answer_avoids_second_llm_call() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        llm = FakeLLM(
+            analysis=[_analysis(
+                status="no_rag", search_plan=None, topic_options=[],
+                answer="Здравствуйте! Чем помочь по 1С:ERP?",
+            )],
+            smalltalk="НЕ ДОЛЖНО ВЫЗЫВАТЬСЯ",
+        )
+        retrieval = FakeRetrieval(Path(tmp))
+        agent = _agent(Path(tmp), llm, retrieval)
+        events, result = _run(_events(agent, "Привет"))
+    assert result.status == "success"
+    assert result.state.current_topic is None
+    assert retrieval.calls == []
+    assert llm.smalltalk_prompts == [], llm.smalltalk_prompts
+    assert [b.content for b in result.content if isinstance(b, TextBlock)] == [
+        "Здравствуйте! Чем помочь по 1С:ERP?"
+    ]
+
+
+@test
 def smalltalk_clears_topic_and_streams_text() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         llm = FakeLLM(analysis=[_analysis(status="no_rag", search_plan=None, topic_options=[])],
