@@ -413,7 +413,7 @@ class MessageWorker:
         await sender.finalize_partial()
         await self._finish_result(
             item, record, result, agent_sec, sender.texts_sent, sender, send_error,
-            send_attachments=False,
+            send_attachments=True,  # картинки уже отправлены событиями потока; attachments — документы
         )
 
     async def _handle_legacy(

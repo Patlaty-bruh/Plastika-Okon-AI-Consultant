@@ -815,7 +815,7 @@ CLARIFY_OPTIONS = [
 ]
 
 
-def _stream_events(blocks, *, state=None):
+def _stream_events(blocks, *, state=None, attachments=None):
     events = []
     for block in blocks:
         if block["type"] == "text":
@@ -831,6 +831,7 @@ def _stream_events(blocks, *, state=None):
         status="success",
         message="",
         content=AgentResponse.model_validate({"status": "success", "content": blocks}).content,
+        attachments=list(attachments or []),
         state=state or AgentState(),
     )
     events.append({"type": "result", "result": result.model_dump()})
@@ -1280,6 +1281,38 @@ def callback_telegram_calls_are_parallel() -> None:
         m_start, m_end = telegram.markup_span
         c_start, c_end = telegram.callback_span
         assert max(m_start, c_start) < min(m_end, c_end), (telegram.markup_span, telegram.callback_span)
+
+
+@test
+def streaming_sends_document_attachments_after_text_without_duplicate_images() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        files = _make_files(tmp_path)
+        store = FakeStore()
+        telegram = FakeTelegram([[_update(1, "инструкция")]])
+
+        async def handler(message, history, state, selected_topic, clarification):
+            blocks = [
+                {"type": "image", "image_id": 101, "path": str(files["image"]), "description": "Шаг 1"},
+                {"type": "text", "content": "Откройте раздел документов."},
+            ]
+            attachments = [
+                Attachment(type="file", path=str(files["doc"]), description="Инструкция"),
+            ]
+            for event in _stream_events(blocks, attachments=attachments):
+                yield event
+
+        agent = FakeStreamAgent(handler)
+        settings = _settings(tmp_path, telegram_draft_interval_seconds=0.0)
+        app = _run_polling(settings, telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: any(x[0] == "document" for x in telegram.sent))
+            client.get("/health")
+        kinds = [x[0] for x in telegram.sent]
+        assert kinds == ["photo", "message", "document"], telegram.sent
+        assert telegram.sent[0][2] == "step_01.png", telegram.sent[0]
+        assert telegram.sent[1][2] == "Откройте раздел документов.", telegram.sent[1]
+        assert telegram.sent[2] == ("document", CHAT_ID, "Инструкция.docx", "Инструкция"), telegram.sent[2]
 
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
