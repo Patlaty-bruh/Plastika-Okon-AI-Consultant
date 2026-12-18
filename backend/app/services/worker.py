@@ -69,6 +69,7 @@ class BlockSender:
         self._draft_id = 0
         self._last_draft_at = 0.0
         self._draft_started = False
+        self._draft_task: asyncio.Task[None] | None = None
         self.send_sec = 0.0
         self.texts_sent: list[str] = []
         self.images_sent = 0
@@ -91,9 +92,19 @@ class BlockSender:
         now = time.monotonic()
         if now - self._last_draft_at < self._interval:
             return
+        # не копим очередь черновиков: пока предыдущий черновик в полёте — пропускаем
+        if self._draft_task is not None and not self._draft_task.done():
+            return
         text = "".join(self._current)
         if not text.strip():
             return
+        self._last_draft_at = now
+        # черновик отправляется в фоне и не задерживает приём текста от агента
+        self._draft_task = asyncio.create_task(self._send_draft(text))
+        # даём задаче стартовать, но не ждём сетевой ответ Telegram
+        await asyncio.sleep(0)
+
+    async def _send_draft(self, text: str) -> None:
         started = time.monotonic()
         try:
             await self._telegram.send_message_draft(self._chat_id, self._draft_id, text)
@@ -104,9 +115,23 @@ class BlockSender:
         except TelegramError as exc:
             self._drafts_enabled = False
             log.warning("sendMessageDraft не удался (chat_id=%s): %s", self._chat_id, exc)
+        except asyncio.CancelledError:
+            raise
         finally:
-            self._last_draft_at = now
             self.send_sec += time.monotonic() - started
+
+    async def _stop_draft(self) -> None:
+        """Отменить/дождаться фоновый черновик перед финальной отправкой текста."""
+        task = self._draft_task
+        self._draft_task = None
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
 
     def has_pending_text(self) -> bool:
         return bool("".join(self._current).strip())
@@ -116,6 +141,7 @@ class BlockSender:
         text = (full_text or "").strip() or "".join(self._current).strip()
         self._current = []
         self._draft_started = False
+        await self._stop_draft()
         if not text:
             return None, None
         started = time.monotonic()
@@ -132,6 +158,7 @@ class BlockSender:
         return text, None
 
     async def finalize_partial(self) -> str | None:
+        await self._stop_draft()
         if not self.has_pending_text():
             self._current = []
             return None

@@ -36,6 +36,9 @@ class DeepSeekLLM:
 
     def __init__(self, settings: AgentSettings) -> None:
         self._model_name = settings.llm_model
+        self._max_tokens_analyzer = settings.llm_max_tokens_analyzer
+        self._max_tokens_answer = settings.llm_max_tokens_answer
+        self._max_tokens_smalltalk = settings.llm_max_tokens_smalltalk
         self._client = ChatOpenAI(
             model=settings.llm_model,
             base_url=settings.llm_base_url,
@@ -54,7 +57,10 @@ class DeepSeekLLM:
     async def stream_json(self, system: str, user: str) -> AsyncIterator[str]:
         """Потоковый вызов LLM в JSON-режиме: отдаёт куски текста по мере генерации."""
         messages = [SystemMessage(content=system), HumanMessage(content=user)]
-        client = self._client.bind(response_format={"type": "json_object"})
+        bind_kwargs: dict[str, object] = {"response_format": {"type": "json_object"}}
+        if self._max_tokens_answer > 0:
+            bind_kwargs["max_tokens"] = self._max_tokens_answer
+        client = self._client.bind(**bind_kwargs)
         parent = tracing.current_span_name()
         span_name = f"{parent}.llm" if parent else "llm"
         with tracing.span(
@@ -90,7 +96,13 @@ class DeepSeekLLM:
 
     async def _invoke(self, system: str, user: str, *, json_mode: bool) -> str:
         messages = [SystemMessage(content=system), HumanMessage(content=user)]
-        client = self._client.bind(response_format={"type": "json_object"}) if json_mode else self._client
+        bind_kwargs: dict[str, object] = {}
+        if json_mode:
+            bind_kwargs["response_format"] = {"type": "json_object"}
+        max_tokens = self._max_tokens_analyzer if json_mode else self._max_tokens_smalltalk
+        if max_tokens > 0:
+            bind_kwargs["max_tokens"] = max_tokens
+        client = self._client.bind(**bind_kwargs) if bind_kwargs else self._client
         parent = tracing.current_span_name()
         span_name = f"{parent}.llm" if parent else "llm"
         with tracing.span(

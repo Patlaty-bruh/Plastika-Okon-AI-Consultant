@@ -48,6 +48,17 @@ class AgentSettings(BaseSettings):
 
     # сколько последних сообщений истории учитывать
     history_limit: int = 20
+    # Бюджет истории в промптах (экономия токенов и времени LLM): анализатору и ответу
+    # передаются только последние сообщения в пределах лимита символов, длинные обрезаются
+    history_analyzer_max_messages: int = 6
+    history_analyzer_max_chars: int = 3000
+    history_answer_max_messages: int = 6
+    history_answer_max_chars: int = 4000
+    history_message_max_chars: int = 600
+    # Лимиты completion-токенов LLM (0 — без ограничения)
+    llm_max_tokens_analyzer: int = 500
+    llm_max_tokens_answer: int = 1000
+    llm_max_tokens_smalltalk: int = 400
     # ограничения на вложения в ответе агента:
     # иллюстрации — у не более чем N самых релевантных шагов (у шага берутся все его картинки)
     max_image_steps_in_answer: int = 3

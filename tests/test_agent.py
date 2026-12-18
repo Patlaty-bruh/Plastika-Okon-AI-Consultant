@@ -22,6 +22,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from agent.agent import DocAgent  # noqa: E402
 from agent.config import AgentSettings  # noqa: E402
 from agent.errors import AgentLLMError  # noqa: E402
+from agent.llm import DeepSeekLLM  # noqa: E402
 from agent.schemas import (  # noqa: E402
     AgentResponse,
     AgentState,
@@ -628,6 +629,71 @@ def response_clarification_without_options_gets_step_buttons() -> None:
         events, result = _run(_events(agent, "Как оформить производство без заказа?"))
         assert result.status == "clarification", result
         assert len(result.follow_up_options) >= 2, result.follow_up_options
+
+
+@test
+def prompt_history_is_trimmed_for_analyzer_and_answer() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        llm = FakeLLM()
+        retrieval = FakeRetrieval(Path(tmp))
+        agent = _agent(Path(tmp), llm, retrieval)
+        history = [
+            {
+                "role": "user" if i % 2 == 0 else "assistant",
+                "content": f"история-{i} " + ("x" * 1200),
+            }
+            for i in range(12)
+        ]
+        result = _run(agent.process_message("вопрос", history=history))
+        assert result.status == "success", result
+    analyzer_prompt = llm.analyzer_prompts[0]
+    answer_prompt = llm.answer_prompts[0]
+    for name, prompt in (("analyzer", analyzer_prompt), ("answer", answer_prompt)):
+        assert "история-11" in prompt, name
+        assert "история-0" not in prompt, f"{name}: старая история должна отбрасываться"
+        assert "x" * 700 not in prompt, f"{name}: длинное сообщение должно обрезаться"
+    assert len(analyzer_prompt) < 10000, len(analyzer_prompt)
+    assert len(answer_prompt) < 14000, len(answer_prompt)
+
+
+@test
+def deepseek_llm_passes_max_tokens_limits() -> None:
+    from types import SimpleNamespace
+
+    settings = AgentSettings(
+        _env_file=None, deepseek_api="test", opik_enabled=False,
+        llm_max_tokens_analyzer=321, llm_max_tokens_answer=654, llm_max_tokens_smalltalk=123,
+    )
+    llm = DeepSeekLLM(settings)
+    binds: list[dict[str, Any]] = []
+
+    class Bound:
+        async def ainvoke(self, messages):
+            return SimpleNamespace(content='{"status": "answer"}', usage_metadata=None)
+
+        async def astream(self, messages):
+            yield SimpleNamespace(
+                content='{"status": "success", "content": []}', usage_metadata=None
+            )
+
+    class Base:
+        def bind(self, **kwargs):
+            binds.append(kwargs)
+            return Bound()
+
+    llm._client = Base()
+    raw = asyncio.run(llm.complete_json("s", "u"))
+
+    async def consume() -> list[str]:
+        return [piece async for piece in llm.stream_json("s", "u")]
+
+    pieces = asyncio.run(consume())
+    asyncio.run(llm.complete("s", "u"))
+    assert raw.startswith("{"), raw
+    assert pieces, pieces
+    assert binds[0] == {"response_format": {"type": "json_object"}, "max_tokens": 321}, binds
+    assert binds[1] == {"response_format": {"type": "json_object"}, "max_tokens": 654}, binds
+    assert binds[2] == {"max_tokens": 123}, binds
 
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):

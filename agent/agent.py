@@ -44,7 +44,7 @@ from agent.schemas import (
     SelectedTopic,
     TextBlock,
 )
-from agent.state import normalize_history, normalize_state
+from agent.state import normalize_history, normalize_state, trim_history
 from agent.stream_parser import StreamingResponseParser
 from agent.validation import (
     MAX_TEXT_BLOCK_CHARS,
@@ -277,9 +277,10 @@ class DocAgent:
             }
             return
 
+        answer_history = self._trim_answer_history(hist)
         if analysis.status == "no_rag":
             async with asyncio.timeout_at(call_timeout):
-                answer = await generate_smalltalk_answer(text, hist, llm=self._llm)
+                answer = await generate_smalltalk_answer(text, answer_history, llm=self._llm)
             answer = answer.strip() or DEFAULT_NOT_FOUND_ANSWER
             yield {"type": "text_start"}
             yield {"type": "text_delta", "text": answer}
@@ -327,9 +328,17 @@ class DocAgent:
             return
 
         async for event in self._stream_answer_events(
-            text, hist, plan, execution, prev_state, selected, fallback_topic, deadline
+            text, answer_history, plan, execution, prev_state, selected, fallback_topic, deadline
         ):
             yield event
+
+    def _trim_answer_history(self, history: Sequence[Message]) -> list[Message]:
+        return trim_history(
+            history,
+            max_messages=self._agent_settings.history_answer_max_messages,
+            max_chars=self._agent_settings.history_answer_max_chars,
+            max_message_chars=self._agent_settings.history_message_max_chars,
+        )
 
     async def _execute_with_deadline(self, plan: SearchPlan, deadline: float | None) -> ExecutionResult:
         async with asyncio.timeout_at(deadline):

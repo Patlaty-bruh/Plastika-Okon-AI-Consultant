@@ -316,12 +316,19 @@ class TelegramPoller:
         keyboard_message_id = row.get("message_id")
         if not isinstance(keyboard_message_id, int):
             keyboard_message_id = callback_message_id if isinstance(callback_message_id, int) else None
-        if keyboard_message_id is not None:
+        async def remove_keyboard() -> None:
+            if keyboard_message_id is None:
+                return
             try:
                 await self._telegram.edit_message_reply_markup(chat_id, keyboard_message_id, None)
             except (TelegramError, AttributeError) as exc:
                 log.warning("Callback: не удалось убрать клавиатуру %s: %s", keyboard_message_id, exc)
-        await answer()
+
+        # снятие клавиатуры и answerCallbackQuery независимы — отправляем параллельно
+        if keyboard_message_id is not None:
+            await asyncio.gather(remove_keyboard(), answer())
+        else:
+            await answer()
 
         received_at = utcnow()
         start_mono = time.monotonic()

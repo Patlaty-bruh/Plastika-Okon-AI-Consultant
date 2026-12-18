@@ -48,7 +48,7 @@ from backend.app.main import create_app  # noqa: E402
 from backend.app.services.agent_client import AgentClient, AgentClientError  # noqa: E402
 from backend.app.services.polling import UNSUPPORTED_REPLY  # noqa: E402
 from backend.app.services.telegram import TelegramError  # noqa: E402
-from backend.app.services.worker import ERROR_REPLY  # noqa: E402
+from backend.app.services.worker import ERROR_REPLY, BlockSender  # noqa: E402
 
 TESTS = []
 CHAT_ID = 42
@@ -162,6 +162,11 @@ class FakeTelegram:
         self.sent_markup: list[tuple] = []
         self.fail_drafts = False
         self.draft_supported = True
+        self.draft_delay = 0.0
+        self.markup_delay = 0.0
+        self.callback_delay = 0.0
+        self.markup_span: tuple[float, float] | None = None
+        self.callback_span: tuple[float, float] | None = None
 
     async def get_webhook_info(self) -> dict:
         self.webhook_info_calls += 1
@@ -194,15 +199,25 @@ class FakeTelegram:
             raise AttributeError("sendMessageDraft")
         if self.fail_drafts:
             raise TelegramError("Telegram sendMessageDraft: Bad Request")
+        if self.draft_delay:
+            await asyncio.sleep(self.draft_delay)
         self.drafts.append((chat_id, draft_id, text))
 
     async def edit_message_reply_markup(self, chat_id: int, message_id: int, reply_markup=None) -> None:
+        started = time.monotonic()
+        if self.markup_delay:
+            await asyncio.sleep(self.markup_delay)
         self.markups_removed.append((chat_id, message_id))
         if reply_markup is not None:
             self.edited_markups.append((chat_id, message_id, reply_markup))
+        self.markup_span = (started, time.monotonic())
 
     async def answer_callback_query(self, callback_query_id: str, text: str | None = None) -> None:
+        started = time.monotonic()
+        if self.callback_delay:
+            await asyncio.sleep(self.callback_delay)
         self.callback_answers.append((callback_query_id, text))
+        self.callback_span = (started, time.monotonic())
 
     async def send_photo(self, chat_id: int, file_path: Path, caption: str | None = None) -> None:
         self._maybe_fail(file_path)
@@ -1199,6 +1214,72 @@ def success_answer_with_follow_up_options_gets_inline_keyboard() -> None:
         buttons = [b for row_ in markup["inline_keyboard"] for b in row_]
         assert [b["text"] for b in buttons] == ["Шаг 1. Открыть журнал", "Шаг 2. Заполнить шапку"], buttons
         assert buttons[0]["callback_data"] == f"clr:{row['id']}:0", buttons
+
+
+@test
+def draft_sending_is_non_blocking_and_cancelled_before_final_message() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        settings = _settings(tmp_path, telegram_draft_interval_seconds=0.0)
+        telegram = FakeTelegram([])
+        telegram.draft_delay = 0.4
+        sender = BlockSender(settings, telegram, CHAT_ID, "private")
+
+        async def scenario():
+            sender.begin_text()
+            started = time.monotonic()
+            await sender.push_text("Начало ответа")
+            push_elapsed = time.monotonic() - started
+            started = time.monotonic()
+            text, err = await sender.end_text("Начало ответа")
+            end_elapsed = time.monotonic() - started
+            return push_elapsed, end_elapsed, text, err
+
+        push_elapsed, end_elapsed, text, err = asyncio.run(scenario())
+        assert err is None, err
+        assert text == "Начало ответа", text
+        assert push_elapsed < 0.25, f"push_text ждал черновик: {push_elapsed:.3f}s"
+        assert end_elapsed < 0.25, f"end_text ждал черновик: {end_elapsed:.3f}s"
+        assert not telegram.drafts, telegram.drafts
+        assert telegram.sent and telegram.sent[-1][2] == "Начало ответа", telegram.sent
+
+
+@test
+def callback_telegram_calls_are_parallel() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        store = FakeStore()
+        telegram = FakeTelegram([[_update(1, "как это сделать?")]])
+
+        async def handler(message, history, state, selected_topic, clarification):
+            if selected_topic is None:
+                yield {
+                    "type": "result",
+                    "result": AgentResult(
+                        status="clarification",
+                        message="Уточните, о каком процессе речь?",
+                        topic_options=[TopicOption(**opt) for opt in CLARIFY_OPTIONS],
+                        state=AgentState(),
+                    ).model_dump(),
+                }
+                return
+            for event in _stream_events([{"type": "text", "content": "Готово."}]):
+                yield event
+
+        agent = FakeStreamAgent(handler)
+        app = _run_polling(_settings(tmp_path), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: len(store.clarifications) == 1)
+            row = next(iter(store.clarifications.values()))
+            telegram.markup_delay = 0.25
+            telegram.callback_delay = 0.25
+            telegram.batches.append([_callback_update(77, f"clr:{row['id']}:0")])
+            _wait_until(lambda: len(agent.calls) >= 2)
+            client.get("/health")
+        assert telegram.markup_span and telegram.callback_span, (telegram.markup_span, telegram.callback_span)
+        m_start, m_end = telegram.markup_span
+        c_start, c_end = telegram.callback_span
+        assert max(m_start, c_start) < min(m_end, c_end), (telegram.markup_span, telegram.callback_span)
 
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):

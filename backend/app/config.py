@@ -32,7 +32,7 @@ class BackendSettings(BaseSettings):
     telegram_poll_retry_seconds: float = 3.0
     # Streaming: черновики sendMessageDraft в приватных чатах + финальное сообщение
     telegram_stream_enabled: bool = True
-    telegram_draft_interval_seconds: float = 0.8
+    telegram_draft_interval_seconds: float = 1.2
     # Сколько живёт предложение выбрать тему (сек)
     clarification_ttl_seconds: int = 3600
 

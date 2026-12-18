@@ -36,6 +36,7 @@ from agent.prompts import (
     SELECTED_TOPIC_HINT,
 )
 from agent.config import AgentSettings
+from agent.state import trim_history
 
 log = logging.getLogger(__name__)
 
@@ -238,9 +239,15 @@ async def build_analysis(
         state_dict = state.model_dump()
     else:
         state_dict = {"current_topic": state.model_dump()}
+    prompt_history = trim_history(
+        history,
+        max_messages=settings.history_analyzer_max_messages,
+        max_chars=settings.history_analyzer_max_chars,
+        max_message_chars=settings.history_message_max_chars,
+    )
     user_prompt = build_analyzer_user_prompt(
         message,
-        history,
+        prompt_history,
         state_dict,
         process_catalog,
         selected_topic=selected_topic,
@@ -250,7 +257,7 @@ async def build_analysis(
         "analyzer",
         input={
             "message": message,
-            "history": [m.model_dump() for m in history],
+            "history": [m.model_dump() for m in prompt_history],
             "state": state_dict,
             "catalog_size": len(process_catalog),
             "selected_topic": selected_topic.model_dump() if selected_topic else None,
