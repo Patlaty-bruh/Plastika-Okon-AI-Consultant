@@ -13,7 +13,7 @@ import time
 import uuid
 from typing import Any
 
-from agent.schemas import SelectedTopic
+from agent.schemas import ClarificationContext, SelectedStep, SelectedTopic, TopicOption
 from backend.app.config import BackendSettings
 from backend.app.database.admin_store import AdminStore
 from backend.app.database.dialog import DialogStore
@@ -27,8 +27,8 @@ UNSUPPORTED_REPLY = "Поддерживаются только текстовы�
 
 import re
 
-CALLBACK_RE = re.compile(r"^clr:([0-9a-f]{8}):(\d{1,2})$")
-CALLBACK_PATTERN = re.compile(r"^clr:([0-9a-f]{8}):(\d{1,2})$")
+CALLBACK_RE = re.compile(r"^clr:([0-9a-f]{8}):(\d{1,3})$")
+CALLBACK_PATTERN = re.compile(r"^clr:([0-9a-f]{8}):(\d{1,3})$")
 STALE_CLARIFICATION_REPLY = "Уточнение уже неактуально."
 UNKNOWN_OPTION_REPLY = "Неизвестный вариант. Напишите вопрос заново."
 
@@ -301,8 +301,10 @@ class TelegramPoller:
             await answer("Уточнение уже неактуально.")
             return
         option_title = str(option["title"]).strip()
-        # process_id=None — вариант-продолжение (ответ на вопрос LLM №2): отправляем текст
+        # process_id=None — вариант-продолжение (ответ на вопрос LLM №2): отправляем текст.
+        # step_process_id — кнопка конкретного шага: передаём шаг агенту явно.
         selected: SelectedTopic | None = None
+        selected_step: SelectedStep | None = None
         if option.get("process_id") is not None:
             try:
                 selected = SelectedTopic(
@@ -310,6 +312,19 @@ class TelegramPoller:
                 )
             except (KeyError, TypeError, ValueError):
                 log.warning("Callback: некорректный вариант %r", option)
+                await answer("Уточнение уже неактуально.")
+                return
+        elif option.get("step_process_id") is not None:
+            try:
+                raw_order = option.get("step_order")
+                order = int(raw_order) if raw_order is not None else None
+                selected_step = SelectedStep(
+                    process_id=int(option["step_process_id"]),
+                    order_number=order,
+                    title=option_title,
+                )
+            except (KeyError, TypeError, ValueError):
+                log.warning("Callback: некорректный вариант шага %r", option)
                 await answer("Уточнение уже неактуально.")
                 return
 
@@ -332,8 +347,23 @@ class TelegramPoller:
 
         received_at = utcnow()
         start_mono = time.monotonic()
+        clarification_context: dict[str, Any] | None = None
         if selected is not None:
             original_message = str(row.get("original_message") or selected.title)
+        elif selected_step is not None:
+            original_message = _step_note(selected_step)
+            snapshot: list[TopicOption] = []
+            for raw_option in options:
+                if isinstance(raw_option, dict):
+                    try:
+                        snapshot.append(TopicOption.model_validate(raw_option))
+                    except Exception:  # noqa: BLE001
+                        continue
+            clarification_context = ClarificationContext(
+                original_message=str(row.get("original_message") or option_title),
+                clarification_message=row.get("clarification_message"),
+                topic_options=snapshot,
+            ).model_dump(exclude_none=True)
         else:
             original_message = option_title
         user_name, username = _sender_info(sender, user_id)
@@ -347,10 +377,12 @@ class TelegramPoller:
             message=original_message,
             received_at=received_at,
         )
-        stage_subtitle = (
-            f"Выбрана тема: {selected.title}" if selected is not None
-            else f"Выбран вариант: {option_title}"
-        )
+        if selected is not None:
+            stage_subtitle = f"Выбрана тема: {selected.title}"
+        elif selected_step is not None:
+            stage_subtitle = f"Выбран шаг: {selected_step.title}"
+        else:
+            stage_subtitle = f"Выбран вариант: {option_title}"
         record.stages.append(
             make_stage("telegram_update", stage_subtitle,
                        time.monotonic() - start_mono,
@@ -367,6 +399,8 @@ class TelegramPoller:
                 queued_mono=time.monotonic(),
                 chat_type=chat_type,
                 selected_topic=selected.model_dump() if selected is not None else None,
+                selected_step=selected_step.model_dump() if selected_step is not None else None,
+                clarification_context=clarification_context,
                 from_callback=selected is not None,
             )
         )
@@ -384,6 +418,18 @@ class TelegramPoller:
             await self._telegram.send_message(chat_id, text)
         except TelegramError as exc:
             log.error("Не удалось ответить в chat_id=%s: %s", chat_id, exc)
+
+
+def _step_note(step: SelectedStep) -> str:
+    """Пометка в истории и в чате вместо сообщения пользователя."""
+    title = step.title.strip()
+    if not title:
+        return "Вы выбрали шаг"
+    if title.lower().startswith("шаг"):
+        return f"Вы выбрали {title[0].lower() + title[1:]}"
+    if step.order_number is not None:
+        return f"Вы выбрали шаг {step.order_number}. {title}"
+    return f"Вы выбрали: {title}"
 
 
 def _sender_info(sender: dict[str, Any], user_id: int | None) -> tuple[str, str]:

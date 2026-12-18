@@ -31,7 +31,9 @@ from agent.schemas import (  # noqa: E402
     ImageBlock,
     Message,
     ProcessRef,
+    SelectedStep,
     SelectedTopic,
+    StepOption,
     TextBlock,
 )
 from agent.stream_parser import StreamingResponseParser  # noqa: E402
@@ -207,6 +209,21 @@ CATALOG = [
 ]
 
 
+FAKE_STEP_ITEMS = {
+    4: [
+        StepOption(process_id=4, order_number=1, title="Шаг 1. Открыть журнал"),
+        StepOption(process_id=4, order_number=2, title="Шаг 2. Создать документ"),
+        StepOption(process_id=4, order_number=3, title="Шаг 3. Заполнить шапку"),
+    ],
+    9: [
+        StepOption(process_id=9, order_number=1, title="Шаг 1. Шаг про ТМЦ"),
+    ],
+    7: [
+        StepOption(process_id=7, order_number=1, title="Шаг 1. Создать перемещение"),
+    ],
+}
+
+
 def _agent(tmp: Path, llm: FakeLLM, retrieval: FakeRetrieval | None = None) -> DocAgent:
     return DocAgent(
         settings=Settings(),
@@ -214,6 +231,7 @@ def _agent(tmp: Path, llm: FakeLLM, retrieval: FakeRetrieval | None = None) -> D
         llm=llm,
         retrieval=retrieval or FakeRetrieval(tmp),
         process_catalog=lambda: list(CATALOG),
+        process_steps=lambda process_id: list(FAKE_STEP_ITEMS.get(process_id, [])),
     )
 
 
@@ -663,6 +681,63 @@ def response_clarification_without_options_gets_step_buttons() -> None:
         events, result = _run(_events(agent, "Как оформить производство без заказа?"))
         assert result.status == "clarification", result
         assert len(result.follow_up_options) >= 2, result.follow_up_options
+
+
+@test
+def selected_step_works_with_empty_history_and_returns_other_steps() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        llm = FakeLLM(answers=[_answer([{"type": "text", "content": "Нажмите Создать."}])])
+        retrieval = FakeRetrieval(Path(tmp))
+        agent = _agent(Path(tmp), llm, retrieval)
+        result = _run(agent.process_message(
+            "Вы выбрали шаг 2. Создать документ",
+            history=[],
+            state={},
+            selected_step=SelectedStep(
+                process_id=4, order_number=2, title="Шаг 2. Создать документ"
+            ),
+            clarification=ClarificationContext(
+                original_message="Как создать документ?",
+                clarification_message="Уточните шаг",
+                topic_options=[{"process_id": 4, "title": "Производство без заказа"}],
+            ),
+        ))
+    assert result.status == "success", result
+    assert llm.analyzer_prompts == [], "LLM №1 не должен вызываться при выбранном шаге"
+    assert retrieval.calls and retrieval.calls[0][2] == 4, retrieval.calls
+    assert "Как создать документ?" in llm.answer_prompts[0]
+    assert result.state.current_topic is not None and result.state.current_topic.process_id == 4
+    assert [s.order_number for s in result.follow_up_steps] == [1, 3], result.follow_up_steps
+    assert result.follow_up_options == ["Шаг 1. Открыть журнал", "Шаг 3. Заполнить шапку"]
+    assert result.follow_up_steps[0].process_id == 4
+
+
+@test
+def free_text_success_returns_all_steps_except_current() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        llm = FakeLLM(answers=[_answer([{"type": "text", "content": "Нажмите Создать."}])])
+        retrieval = FakeRetrieval(Path(tmp))
+        agent = _agent(Path(tmp), llm, retrieval)
+        result = _run(agent.process_message("Как создать документ?"))
+    assert result.status == "success", result
+    # верхний шаг execution — шаг 2 (similarity 0.8 у 42 выше 0.9? фактически 41 similarity 0.9)
+    assert result.follow_up_steps, result.follow_up_steps
+    assert all(step.process_id == 4 for step in result.follow_up_steps)
+    assert len(result.follow_up_steps) == 2, result.follow_up_steps
+
+
+@test
+def overview_success_returns_even_current_step() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        llm = FakeLLM(
+            analysis=[_analysis(search_plan={"depth": "overview"})],
+            answers=[_answer([{"type": "text", "content": "Описание процесса."}])],
+        )
+        retrieval = FakeRetrieval(Path(tmp))
+        agent = _agent(Path(tmp), llm, retrieval)
+        result = _run(agent.process_message("Что это за процесс?"))
+    assert result.status == "success", result
+    assert [s.order_number for s in result.follow_up_steps] == [1, 2, 3], result.follow_up_steps
 
 
 @test

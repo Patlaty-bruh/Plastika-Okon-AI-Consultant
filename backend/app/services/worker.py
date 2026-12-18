@@ -62,6 +62,8 @@ class IncomingMessage:
     queued_mono: float | None = None
     chat_type: str = "private"
     selected_topic: dict[str, Any] | None = None
+    selected_step: dict[str, Any] | None = None
+    clarification_context: dict[str, Any] | None = None
     from_callback: bool = False
 
 
@@ -323,8 +325,14 @@ class MessageWorker:
             self._store.load_dialog, item.chat_id, self._settings.history_limit
         )
         clarification: ClarificationContext | None = None
-        if not item.from_callback:
+        if item.clarification_context is not None:
+            clarification = ClarificationContext.model_validate(item.clarification_context)
+        elif not item.from_callback:
             clarification = await self._cancel_pending_clarifications(item)
+
+        if item.selected_step and item.text.strip():
+            # короткая пометка в чате о выбранном шаге (она же сохраняется в историю)
+            await self._send_text(item.chat_id, item.text)
 
         agent_started = time.monotonic()
         streamer = getattr(self._agent, "process_stream", None)
@@ -424,7 +432,9 @@ class MessageWorker:
         try:
             async for event in self._agent.process_stream(
                 item.text, history, state,
-                selected_topic=item.selected_topic, clarification=clarification,
+                selected_topic=item.selected_topic,
+                selected_step=item.selected_step,
+                clarification=clarification,
             ):
                 kind = event.get("type")
                 if kind == "text_start":
@@ -491,7 +501,9 @@ class MessageWorker:
         try:
             result = await self._agent.process(
                 item.text, history, state,
-                selected_topic=item.selected_topic, clarification=clarification,
+                selected_topic=item.selected_topic,
+                selected_step=item.selected_step,
+                clarification=clarification,
             )
         except AgentClientError as exc:
             await self._fail_agent(
@@ -597,7 +609,7 @@ class MessageWorker:
                 attachments_count += max(0, len(result.attachments) - len(doc_errors))
                 if doc_errors:
                     send_error = send_error or doc_errors[0]
-            if result.follow_up_options:
+            if result.follow_up_options or result.follow_up_steps:
                 error, _ = await self._send_clarification(
                     item, result, attach_to_message_id=sender.last_message_id
                 )
@@ -631,6 +643,17 @@ class MessageWorker:
         продолжения обычным текстом (LLM №2, process_id=None).
         """
         options = list(result.topic_options)
+        if not options and result.follow_up_steps:
+            options = [
+                TopicOption(
+                    process_id=None,
+                    title=step.title,
+                    step_process_id=step.process_id,
+                    step_order=step.order_number,
+                )
+                for step in result.follow_up_steps
+                if isinstance(step.title, str) and step.title.strip()
+            ]
         if not options and result.follow_up_options:
             options = [
                 TopicOption(process_id=None, title=title)
@@ -660,7 +683,7 @@ class MessageWorker:
                     None,
                     item.text,
                     result.message,
-                    [option.model_dump() for option in options],
+                    [option.model_dump(exclude_none=True) for option in options],
                 )
                 created = True
             except Exception:  # noqa: BLE001

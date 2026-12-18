@@ -25,6 +25,7 @@ from agent.schemas import (
     AgentState,
     ClarificationContext,
     Message,
+    SelectedStep,
     SelectedTopic,
 )
 from rag1c.config import Settings
@@ -45,6 +46,7 @@ class ProcessRequest(BaseModel):
     history: list[Message] = Field(default_factory=list)
     state: AgentState | None = None
     selected_topic: SelectedTopic | None = None
+    selected_step: SelectedStep | None = None
     clarification: ClarificationContext | None = None
 
 
@@ -118,6 +120,7 @@ def build_app(agent: DocAgent | None = None, settings: Settings | None = None) -
                 history=request.history,
                 state=request.state,
                 selected_topic=request.selected_topic,
+                selected_step=request.selected_step,
                 clarification=request.clarification,
             )
         except ValueError as exc:
@@ -145,6 +148,7 @@ def build_app(agent: DocAgent | None = None, settings: Settings | None = None) -
                         history=request.history,
                         state=request.state,
                         selected_topic=request.selected_topic,
+                        selected_step=request.selected_step,
                         clarification=request.clarification,
                     ):
                         if event.get("type") == "result" and hasattr(event.get("result"), "model_dump"):
@@ -156,6 +160,7 @@ def build_app(agent: DocAgent | None = None, settings: Settings | None = None) -
                         history=request.history,
                         state=request.state,
                         selected_topic=request.selected_topic,
+                        selected_step=request.selected_step,
                         clarification=request.clarification,
                     )
                     yield json.dumps({"type": "result", "result": result.model_dump()}, ensure_ascii=False) + "\n"

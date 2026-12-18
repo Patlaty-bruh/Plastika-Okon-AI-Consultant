@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
-from agent.schemas import AgentResult, ClarificationContext, Message, SelectedTopic
+from agent.schemas import AgentResult, ClarificationContext, Message, SelectedStep, SelectedTopic
 from backend.app.config import BackendSettings
 
 log = logging.getLogger(__name__)
@@ -40,6 +40,7 @@ class AgentClient:
         history: list[Message],
         state: dict | None,
         selected_topic: SelectedTopic | dict[str, Any] | None,
+        selected_step: SelectedStep | dict[str, Any] | None,
         clarification: ClarificationContext | dict[str, Any] | None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -50,6 +51,10 @@ class AgentClient:
         if selected_topic is not None:
             payload["selected_topic"] = (
                 selected_topic.model_dump() if isinstance(selected_topic, SelectedTopic) else selected_topic
+            )
+        if selected_step is not None:
+            payload["selected_step"] = (
+                selected_step.model_dump() if isinstance(selected_step, SelectedStep) else selected_step
             )
         if clarification is not None:
             payload["clarification"] = (
@@ -66,10 +71,11 @@ class AgentClient:
         state: dict | None,
         *,
         selected_topic: SelectedTopic | dict[str, Any] | None = None,
+        selected_step: SelectedStep | dict[str, Any] | None = None,
         clarification: ClarificationContext | dict[str, Any] | None = None,
     ) -> AgentResult:
         """Отправить сообщение с историей и state, вернуть провалидированный ответ агента."""
-        payload = self._payload(message, history, state, selected_topic, clarification)
+        payload = self._payload(message, history, state, selected_topic, selected_step, clarification)
         try:
             response = await self._client.post("/process", json=payload, headers=self._headers)
         except httpx.HTTPError as exc:
@@ -90,10 +96,11 @@ class AgentClient:
         state: dict | None,
         *,
         selected_topic: SelectedTopic | dict[str, Any] | None = None,
+        selected_step: SelectedStep | dict[str, Any] | None = None,
         clarification: ClarificationContext | dict[str, Any] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Потоковый вызов агента: события NDJSON (text_start/text_delta/text_end/image/result)."""
-        payload = self._payload(message, history, state, selected_topic, clarification)
+        payload = self._payload(message, history, state, selected_topic, selected_step, clarification)
         try:
             async with self._client.stream(
                 "POST", "/process/stream", json=payload, headers=self._headers

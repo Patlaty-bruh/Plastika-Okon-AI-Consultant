@@ -57,12 +57,31 @@ class TopicOption(BaseModel):
 
     process_id: int | None = None
     title: str
+    # Для кнопки-шага (process_id=None): к какому процессу и шагу относится вариант
+    step_process_id: int | None = None
+    step_order: int | None = None
 
 
 class SelectedTopic(BaseModel):
     """Тема, выбранная пользователем кнопкой из предложенных вариантов."""
 
     process_id: int
+    title: str
+
+
+class StepOption(BaseModel):
+    """Шаг процесса для кнопки перехода между шагами."""
+
+    process_id: int
+    order_number: int | None = None
+    title: str
+
+
+class SelectedStep(BaseModel):
+    """Шаг, выбранный пользователем кнопкой (передаётся агенту явно, а не из истории)."""
+
+    process_id: int
+    order_number: int | None = None
     title: str
 
 
@@ -189,6 +208,10 @@ class AgentResult(BaseModel):
     topic_options: list[TopicOption] = Field(default_factory=list)
     # варианты-кнопки уточняющего вопроса LLM №2 (продолжение текстом)
     follow_up_options: list[str] = Field(default_factory=list)
+    # структурированные кнопки-шаги: процесс + номер шага + подпись
+    follow_up_steps: list[StepOption] = Field(default_factory=list)
+    # структурированные кнопки-шаги: процесс + номер шага + подпись
+    follow_up_steps: list[StepOption] = Field(default_factory=list)
     images: list[ImageAsset] = Field(default_factory=list)
     # исходные документы процесса (прикладываются только к вопросу о процессе в целом)
     attachments: list[Attachment] = Field(default_factory=list)
