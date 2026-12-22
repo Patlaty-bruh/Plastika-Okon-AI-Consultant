@@ -29,6 +29,8 @@ import re
 
 CALLBACK_RE = re.compile(r"^clr:([0-9a-f]{8}):(\d{1,3})$")
 CALLBACK_PATTERN = re.compile(r"^clr:([0-9a-f]{8}):(\d{1,3})$")
+FAQ_CALLBACK_RE = re.compile(r"^faq:(\d{1,9})$")
+FAQ_PAGE_CALLBACK_RE = re.compile(r"^faqpg:(\d{1,9}):(\d{1,3})(?::(\d{1,9}))?$")
 STALE_CLARIFICATION_REPLY = "Уточнение уже неактуально."
 UNKNOWN_OPTION_REPLY = "Неизвестный вариант. Напишите вопрос заново."
 
@@ -271,6 +273,23 @@ class TelegramPoller:
             return
 
         data = callback_query.get("data")
+        faq_match = FAQ_CALLBACK_RE.match(data) if isinstance(data, str) else None
+        faq_page_match = FAQ_PAGE_CALLBACK_RE.match(data) if isinstance(data, str) else None
+        if faq_match is not None or faq_page_match is not None:
+            await self._handle_faq_callback(
+                update_id=update_id,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                callback_message_id=(
+                    callback_message_id if isinstance(callback_message_id, int) else None
+                ),
+                sender=sender,
+                user_id=user_id,
+                faq_match=faq_match,
+                faq_page_match=faq_page_match,
+                answer=answer,
+            )
+            return
         match = CALLBACK_RE.match(data) if isinstance(data, str) else None
         if match is None:
             log.warning("Callback: некорректный идентификатор %r", data)
@@ -409,6 +428,108 @@ class TelegramPoller:
                 make_stage("backend", "Проверка доступа · request_id создан",
                            time.monotonic() - start_mono, started_at=received_at,
                            finished_at=utcnow())
+            )
+        else:
+            await self._handle_overflow(update_id, record, received_at)
+
+    async def _handle_faq_callback(
+        self,
+        *,
+        update_id: int,
+        chat_id: int,
+        chat_type: str,
+        callback_message_id: int | None,
+        sender: dict[str, Any],
+        user_id: int | None,
+        faq_match: re.Match[str] | None,
+        faq_page_match: re.Match[str] | None,
+        answer: Any,
+    ) -> None:
+        """Нажатие кнопки готового ответа FAQ или стрелки перелистывания страницы."""
+        received_at = utcnow()
+        start_mono = time.monotonic()
+        if faq_page_match is not None:
+            process_id = int(faq_page_match.group(1))
+            page = int(faq_page_match.group(2))
+            exclude_step_id = (
+                int(faq_page_match.group(3)) if faq_page_match.group(3) else None
+            )
+            await answer()
+            faq_id: int | None = None
+            faq_page: dict[str, Any] | None = {
+                "process_id": process_id,
+                "page": page,
+                "exclude_step_id": exclude_step_id,
+            }
+            callback_text = f"FAQ: страница кнопок {page + 1} (процесс {process_id})"
+            stage_subtitle = f"FAQ: перелистывание кнопок (страница {page + 1})"
+        else:
+            if faq_match is None:
+                await answer()
+                return
+            faq_id = int(faq_match.group(1))
+            faq_page = None
+
+            async def remove_keyboard() -> None:
+                if callback_message_id is None:
+                    return
+                try:
+                    await self._telegram.edit_message_reply_markup(
+                        chat_id, callback_message_id, None
+                    )
+                except (TelegramError, AttributeError) as exc:
+                    log.warning(
+                        "FAQ: не удалось убрать клавиатуру %s: %s", callback_message_id, exc
+                    )
+
+            if callback_message_id is not None:
+                await asyncio.gather(remove_keyboard(), answer())
+            else:
+                await answer()
+            callback_text = f"FAQ #{faq_id}"
+            stage_subtitle = f"FAQ: выбран готовый ответ #{faq_id}"
+
+        user_name, username = _sender_info(sender, user_id)
+        await self._track_user(user_id, user_name, username)
+        record = RequestRecord(
+            request_id=f"req_{uuid.uuid4().hex[:12]}",
+            chat_id=chat_id,
+            user_id=user_id,
+            user_name=user_name,
+            username=username,
+            message=callback_text,
+            received_at=received_at,
+        )
+        record.stages.append(
+            make_stage(
+                "telegram_update", stage_subtitle,
+                time.monotonic() - start_mono,
+                started_at=received_at, finished_at=utcnow(),
+            )
+        )
+        record.queued_at = utcnow()
+        queued = self._worker.enqueue(
+            IncomingMessage(
+                update_id=update_id,
+                chat_id=chat_id,
+                text="",
+                user_id=user_id,
+                record=record,
+                queued_mono=time.monotonic(),
+                chat_type=chat_type,
+                faq_id=faq_id,
+                faq_page=faq_page,
+                callback_message_id=callback_message_id,
+                from_callback=True,
+            )
+        )
+        if queued:
+            record.stages.append(
+                make_stage(
+                    "backend", "Проверка доступа · request_id создан",
+                    time.monotonic() - start_mono,
+                    started_at=received_at, finished_at=utcnow(),
+                )
             )
         else:
             await self._handle_overflow(update_id, record, received_at)

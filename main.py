@@ -24,7 +24,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agent.faq import (  # noqa: E402
     FAQService,
     build_process_faq_answer,
+    build_process_question,
     build_step_faq_answer,
+    build_step_question,
 )
 from rag1c.config import Settings  # noqa: E402
 from rag1c.embeddings import get_embedder, warmup_embeddings  # noqa: E402
@@ -269,6 +271,104 @@ def cmd_faq_rebuild(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def _faq_sync_step_labels(answer: str, steps: list[dict]) -> str:
+    """Обновить заголовки шагов в готовом ответе (формат «Шаг N. Название»)."""
+    import re
+
+    labels = {
+        int(step["order_number"]): f"Шаг {int(step['order_number'])}. {step.get('title') or ''}"
+        for step in steps
+        if step.get("order_number") is not None
+    }
+    lines = []
+    for line in answer.splitlines():
+        match = re.match(r"^Шаг\s+(\d+)\.\s*(.*)$", line)
+        if match and int(match.group(1)) in labels:
+            line = labels[int(match.group(1))]
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def cmd_faq_seed(args: argparse.Namespace, settings: Settings) -> int:
+    """Создать/обновить готовые ответы по шагам выбранных процессов (или всех процессов)."""
+    service = FAQService(settings)
+    with KnowledgeStore(settings) as store:
+        if args.process_id:
+            processes = store.get_processes_by_ids(list(args.process_id))
+        else:
+            processes = store.list_processes()
+        created = 0
+        updated = 0
+        for process in processes:
+            process_id = int(process["id"])
+            title = str(process.get("title") or "").strip()
+            if not title:
+                continue
+            process_question = (
+                args.process_question.format(title=title)
+                if args.process_question
+                else build_process_question(title)
+            )
+            process_answer = build_process_faq_answer(store, process_id)
+            existing_process = next(
+                (entry for entry in service.list(active_only=False)
+                 if entry.level == "process" and entry.process_id == process_id),
+                None,
+            )
+            if existing_process is None:
+                service.create(process_question, process_answer, process_id=process_id)
+                created += 1
+            elif existing_process.question != process_question:
+                service.update(
+                    existing_process.id, question=process_question, answer=process_answer
+                )
+                updated += 1
+            elif existing_process.answer != process_answer:
+                service.update(existing_process.id, answer=process_answer)
+                updated += 1
+
+            tree = store.get_process_tree(process_id)
+            steps = tree.get("steps", []) if tree else []
+            for step in steps:
+                step_id = int(step["id"])
+                order_number = int(step.get("order_number") or 0)
+                step_title = str(step.get("title") or "").strip()
+                if not step_title:
+                    continue
+                if args.limit_buttons and args.limit_buttons <= 10 and order_number > args.limit_buttons:
+                    continue
+                step_question = (
+                    args.step_question.format(
+                        order=order_number, title=step_title, process=title
+                    )
+                    if args.step_question
+                    else build_step_question(step_title, process_title=title)
+                )
+                step_answer = build_step_faq_answer(store, process_id, step_id)
+                step_answer = _faq_sync_step_labels(step_answer, steps)
+                existing_step = next(
+                    (entry for entry in service.list(active_only=False)
+                     if entry.level == "step" and entry.step_id == step_id),
+                    None,
+                )
+                if existing_step is None:
+                    service.create(
+                        step_question, step_answer, process_id=process_id, step_id=step_id
+                    )
+                    created += 1
+                elif existing_step.question != step_question:
+                    service.update(
+                        existing_step.id, question=step_question, answer=step_answer
+                    )
+                    updated += 1
+                elif existing_step.answer != step_answer:
+                    service.update(existing_step.id, answer=step_answer)
+                    updated += 1
+            print(f"  процесс {process_id}: {title} — шагов {len(steps)}")
+    print(f"FAQ-записи синхронизированы: создано {created}, обновлено {updated}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="RAG-база знаний по документации 1С:ERP")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -341,6 +441,28 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("faq-rebuild", help="Пересобрать готовые ответы FAQ из текущей документации")
     p.add_argument("--id", dest="faq_id", type=int, default=None)
     p.set_defaults(func=cmd_faq_rebuild)
+
+    p = sub.add_parser(
+        "faq-seed",
+        help="Создать/обновить готовые ответы FAQ по процессам и всем их шагам",
+    )
+    p.add_argument(
+        "--process-id", type=int, action="append", default=None,
+        help="ID процесса (можно повторять); по умолчанию — все процессы",
+    )
+    p.add_argument(
+        "--process-question", default=None,
+        help="Шаблон вопроса уровня процесса (поддерживает {title}); по умолчанию — естественный вопрос",
+    )
+    p.add_argument(
+        "--step-question", default=None,
+        help="Шаблон вопроса шага (поддерживает {order}, {title}, {process}); по умолчанию — естественный вопрос",
+    )
+    p.add_argument(
+        "--limit-buttons", type=int, default=0,
+        help="0 — все шаги процесса; N — включить только первые N шагов",
+    )
+    p.set_defaults(func=cmd_faq_seed)
     return parser
 
 

@@ -10,7 +10,14 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
-from agent.schemas import AgentResult, ClarificationContext, Message, SelectedStep, SelectedTopic
+from agent.schemas import (
+    AgentResult,
+    ClarificationContext,
+    FaqPage,
+    Message,
+    SelectedStep,
+    SelectedTopic,
+)
 from backend.app.config import BackendSettings
 
 log = logging.getLogger(__name__)
@@ -43,6 +50,7 @@ class AgentClient:
         selected_step: SelectedStep | dict[str, Any] | None,
         clarification: ClarificationContext | dict[str, Any] | None,
         request_id: str | None = None,
+        faq_id: int | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "message": message,
@@ -51,6 +59,8 @@ class AgentClient:
         }
         if request_id:
             payload["request_id"] = request_id
+        if faq_id is not None:
+            payload["faq_id"] = faq_id
         if selected_topic is not None:
             payload["selected_topic"] = (
                 selected_topic.model_dump() if isinstance(selected_topic, SelectedTopic) else selected_topic
@@ -77,10 +87,11 @@ class AgentClient:
         selected_step: SelectedStep | dict[str, Any] | None = None,
         clarification: ClarificationContext | dict[str, Any] | None = None,
         request_id: str | None = None,
+        faq_id: int | None = None,
     ) -> AgentResult:
         """Отправить сообщение с историей и state, вернуть провалидированный ответ агента."""
         payload = self._payload(
-            message, history, state, selected_topic, selected_step, clarification, request_id
+            message, history, state, selected_topic, selected_step, clarification, request_id, faq_id
         )
         try:
             response = await self._client.post("/process", json=payload, headers=self._headers)
@@ -105,10 +116,11 @@ class AgentClient:
         selected_step: SelectedStep | dict[str, Any] | None = None,
         clarification: ClarificationContext | dict[str, Any] | None = None,
         request_id: str | None = None,
+        faq_id: int | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Потоковый вызов агента: события NDJSON (text_start/text_delta/text_end/image/result)."""
         payload = self._payload(
-            message, history, state, selected_topic, selected_step, clarification, request_id
+            message, history, state, selected_topic, selected_step, clarification, request_id, faq_id
         )
         try:
             async with self._client.stream(
@@ -135,6 +147,33 @@ class AgentClient:
                     yield event
         except httpx.HTTPError as exc:
             raise AgentClientError(f"Агент недоступен: {type(exc).__name__}") from exc
+
+    async def faq_page(
+        self,
+        process_id: int,
+        page: int = 0,
+        exclude_step_id: int | None = None,
+    ) -> FaqPage:
+        """Получить страницу кнопок шагов процесса для готового ответа FAQ."""
+        payload: dict[str, Any] = {"process_id": process_id, "page": page}
+        if exclude_step_id is not None:
+            payload["exclude_step_id"] = int(exclude_step_id)
+        try:
+            response = await self._client.post(
+                "/faq/page",
+                json=payload,
+                headers=self._headers,
+            )
+        except httpx.HTTPError as exc:
+            raise AgentClientError(f"Агент недоступен: {type(exc).__name__}") from exc
+        if response.status_code != 200:
+            raise AgentClientError(
+                f"Агент вернул HTTP {response.status_code}: {response.text[:300]}"
+            )
+        try:
+            return FaqPage.model_validate(response.json())
+        except ValidationError as exc:
+            raise AgentClientError(f"Некорректный ответ агента: {exc}") from exc
 
     async def health(self) -> bool:
         try:

@@ -182,6 +182,26 @@ class Attachment(BaseModel):
     description: str | None = None
 
 
+class FaqButton(BaseModel):
+    """Кнопка готового ответа FAQ: открыть FAQ-запись или перелистнуть страницу шагов."""
+
+    label: str
+    faq_id: int | None = None
+    process_id: int | None = None
+    page: int | None = None
+    exclude_step_id: int | None = None
+
+
+class FaqPage(BaseModel):
+    """Страница кнопок шагов процесса для готового ответа FAQ."""
+
+    process_id: int
+    page: int = 0
+    pages: int = 0
+    buttons: list[FaqButton] = Field(default_factory=list)
+    exclude_step_id: int | None = None
+
+
 class RoutingInfo(BaseModel):
     """Метаданные маршрутизации сообщения (до вызова основного Agent)."""
 
@@ -223,6 +243,10 @@ class AgentResult(BaseModel):
     follow_up_options: list[str] = Field(default_factory=list)
     # структурированные кнопки-шаги: процесс + номер шага + подпись
     follow_up_steps: list[StepOption] = Field(default_factory=list)
+    # кнопки готовых ответов FAQ (процесс → шаги, шаг → соседние шаги и процесс)
+    faq_buttons: list[FaqButton] = Field(default_factory=list)
+    # пометка «Вы выбрали шаг …» для ответа шага FAQ (отправляется отдельным сообщением)
+    faq_note: str | None = None
     images: list[ImageAsset] = Field(default_factory=list)
     # исходные документы процесса (прикладываются только к вопросу о процессе в целом)
     attachments: list[Attachment] = Field(default_factory=list)

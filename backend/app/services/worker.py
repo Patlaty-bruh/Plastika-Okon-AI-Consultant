@@ -15,6 +15,7 @@ from agent.schemas import (
     AgentResult,
     Attachment,
     ClarificationContext,
+    FaqButton,
     ImageBlock,
     Message,
     TextBlock,
@@ -38,6 +39,32 @@ START_REPLY = (
 CLEAR_CONTEXT_REPLY = "Контекст диалога очищен. Можете задать новый вопрос."
 CLEAR_CONTEXT_ERROR_REPLY = "Не удалось очистить контекст диалога. Попробуйте позже."
 HANDLED_COMMANDS = ("start", "clearcontext")
+
+
+def _faq_keyboard(buttons: list[FaqButton]) -> dict[str, Any]:
+    """Inline-клавиатура готовых ответов FAQ: кнопки по одной в ряд, стрелки — в один ряд."""
+    rows: list[list[dict[str, str]]] = []
+    navigation: list[dict[str, str]] = []
+    for button in buttons:
+        label = " ".join(str(button.label or "").split())
+        if not label:
+            continue
+        if button.faq_id is not None:
+            rows.append([{
+                "text": label[:60],
+                "callback_data": f"faq:{int(button.faq_id)}",
+            }])
+        elif button.process_id is not None and button.page is not None:
+            callback_data = f"faqpg:{int(button.process_id)}:{int(button.page)}"
+            if button.exclude_step_id is not None:
+                callback_data += f":{int(button.exclude_step_id)}"
+            navigation.append({
+                "text": label[:60],
+                "callback_data": callback_data,
+            })
+    if navigation:
+        rows.append(navigation)
+    return {"inline_keyboard": rows}
 
 
 def parse_command(text: str) -> str | None:
@@ -64,6 +91,9 @@ class IncomingMessage:
     selected_topic: dict[str, Any] | None = None
     selected_step: dict[str, Any] | None = None
     clarification_context: dict[str, Any] | None = None
+    faq_id: int | None = None
+    faq_page: dict[str, Any] | None = None
+    callback_message_id: int | None = None
     from_callback: bool = False
 
 
@@ -321,6 +351,10 @@ class MessageWorker:
             await self._handle_command(item, record, command)
             return
 
+        if item.faq_page is not None:
+            await self._handle_faq_page(item, record)
+            return
+
         history, state = await asyncio.to_thread(
             self._store.load_dialog, item.chat_id, self._settings.history_limit
         )
@@ -340,6 +374,92 @@ class MessageWorker:
             await self._handle_streaming(item, history, state, clarification, record, agent_started)
         else:
             await self._handle_legacy(item, history, state, clarification, record, agent_started)
+
+    async def _handle_faq_page(
+        self, item: IncomingMessage, record: RequestRecord | None
+    ) -> None:
+        """Перелистнуть страницу кнопок шагов готового ответа FAQ (без LLM и агента)."""
+        payload = item.faq_page or {}
+        try:
+            process_id = int(payload.get("process_id") or 0)
+            page = int(payload.get("page") or 0)
+            exclude_step_id = (
+                int(payload["exclude_step_id"])
+                if payload.get("exclude_step_id") is not None
+                else None
+            )
+        except (TypeError, ValueError):
+            process_id, page, exclude_step_id = 0, 0, None
+        stage_subtitle = f"FAQ: страница кнопок {page + 1}"
+        agent_started = time.monotonic()
+        try:
+            method = getattr(self._agent, "faq_page", None)
+            if not callable(method):
+                raise AgentClientError("Агент не поддерживает страницы FAQ")
+            if exclude_step_id is not None:
+                page_obj = await method(process_id, page, exclude_step_id)
+            else:
+                page_obj = await method(process_id, page)
+        except Exception as exc:  # noqa: BLE001 — ошибка страницы не должна ронять consumer
+            elapsed = time.monotonic() - agent_started
+            log.warning("Не удалось получить страницу FAQ: %s", exc)
+            if record is not None:
+                record.agent_sec = elapsed
+                record.stages.append(
+                    make_stage("rag_agent", "Ошибка получения страницы FAQ", elapsed,
+                               status="error", error=str(exc))
+                )
+                record.stages.append(
+                    make_stage("database", "Поиск по документации не выполнялся", 0.0,
+                               status="skipped")
+                )
+                record.stages.append(
+                    make_stage("llm", "LLM не вызывалась", 0.0, status="skipped")
+                )
+                record.stages.append(self._send_stage(0.0, None))
+                await self._finalize(
+                    record, status="error", agent_status="faq_buttons", error=str(exc)
+                )
+            return
+        agent_sec = time.monotonic() - agent_started
+        keyboard = _faq_keyboard(list(page_obj.buttons))
+        send_started = time.monotonic()
+        send_error: str | None = None
+        if item.callback_message_id is not None:
+            try:
+                await self._telegram.edit_message_reply_markup(
+                    item.chat_id, item.callback_message_id, keyboard
+                )
+            except (TelegramError, AttributeError) as exc:
+                send_error = str(exc)
+                log.warning(
+                    "Не удалось обновить кнопки FAQ у сообщения %s: %s",
+                    item.callback_message_id, exc,
+                )
+        elif keyboard["inline_keyboard"]:
+            try:
+                await self._telegram.send_message(
+                    item.chat_id, "Выберите нужный шаг:", reply_markup=keyboard
+                )
+            except TelegramError as exc:
+                send_error = str(exc)
+        send_sec = time.monotonic() - send_started
+        if record is not None:
+            record.agent_sec = agent_sec
+            record.attachments_count = 0
+            record.stages.append(make_stage("rag_agent", stage_subtitle, agent_sec))
+            record.stages.append(
+                make_stage("database", "Поиск по документации не выполнялся", 0.0,
+                           status="skipped")
+            )
+            record.stages.append(make_stage("llm", "LLM не вызывалась", 0.0, status="skipped"))
+            record.stages.append(self._send_stage(send_sec, send_error))
+            await self._finalize(
+                record,
+                status="error" if send_error else "success",
+                agent_status="faq_buttons",
+                error=send_error,
+            )
 
     async def _handle_command(
         self, item: IncomingMessage, record: RequestRecord | None, command: str
@@ -436,9 +556,17 @@ class MessageWorker:
                 selected_step=item.selected_step,
                 clarification=clarification,
                 request_id=record.request_id if record is not None else None,
+                faq_id=item.faq_id,
             ):
                 kind = event.get("type")
-                if kind == "text_start":
+                if kind == "note":
+                    note_text = str(event.get("text") or "").strip()
+                    if note_text:
+                        item.text = note_text
+                        if record is not None:
+                            record.message = note_text
+                        await self._send_text(item.chat_id, note_text)
+                elif kind == "text_start":
                     sender.begin_text()
                 elif kind == "text_delta":
                     await sender.push_text(str(event.get("text") or ""))
@@ -482,6 +610,12 @@ class MessageWorker:
                 item, record, agent_sec, "Агент завершил работу без результата", sender,
             )
             return
+        if result.faq_note and not item.text.strip():
+            # запасной путь для потоков без события note (например, заглушки)
+            item.text = result.faq_note
+            if record is not None:
+                record.message = result.faq_note
+            await self._send_text(item.chat_id, result.faq_note)
         await sender.finalize_partial()
         await self._finish_result(
             item, record, result, agent_sec, sender.texts_sent, sender, send_error,
@@ -506,6 +640,7 @@ class MessageWorker:
                 selected_step=item.selected_step,
                 clarification=clarification,
                 request_id=record.request_id if record is not None else None,
+                faq_id=item.faq_id,
             )
         except AgentClientError as exc:
             await self._fail_agent(
@@ -515,6 +650,11 @@ class MessageWorker:
         agent_sec = time.monotonic() - agent_started
         send_error: str | None = None
         texts: list[str] = []
+        if result.faq_note and not item.text.strip():
+            item.text = result.faq_note
+            if record is not None:
+                record.message = result.faq_note
+            await self._send_text(item.chat_id, result.faq_note)
         if result.content:
             for block in result.content:
                 if isinstance(block, TextBlock):
@@ -623,6 +763,21 @@ class MessageWorker:
                 attachments_count += max(0, len(result.attachments) - len(doc_errors))
                 if doc_errors:
                     send_error = send_error or doc_errors[0]
+            if result.faq_buttons:
+                keyboard = _faq_keyboard(list(result.faq_buttons))
+                if keyboard["inline_keyboard"]:
+                    try:
+                        if sender.last_message_id is not None:
+                            await self._telegram.edit_message_reply_markup(
+                                item.chat_id, sender.last_message_id, keyboard
+                            )
+                        else:
+                            await self._telegram.send_message(
+                                item.chat_id, "Выберите нужный шаг:", reply_markup=keyboard
+                            )
+                    except (TelegramError, AttributeError) as exc:
+                        log.warning("Не удалось прикрепить кнопки FAQ к ответу: %s", exc)
+                        send_error = send_error or str(exc)
             if result.follow_up_options or result.follow_up_steps:
                 error, _ = await self._send_clarification(
                     item, result, attach_to_message_id=sender.last_message_id
@@ -630,14 +785,20 @@ class MessageWorker:
                 if error:
                     send_error = send_error or error
 
-        # сохраняем диалог: сбой Telegram не должен терять историю и state
-        if item.from_callback:
+        # сохраняем диалог: сбой Telegram не должен терять историю и state.
+        # Для ответа шага FAQ пометка «Вы выбрали шаг …» сохраняется как сообщение user.
+        user_text = item.text.strip()
+        if item.from_callback and not (item.faq_id is not None and user_text):
             await asyncio.to_thread(
                 self._store.save_assistant, item.chat_id, assistant_text, result.state.to_dict()
             )
         else:
             await asyncio.to_thread(
-                self._store.save_turn, item.chat_id, item.text, assistant_text, result.state.to_dict()
+                self._store.save_turn,
+                item.chat_id,
+                user_text or item.text,
+                assistant_text,
+                result.state.to_dict(),
             )
 
         send_sec = sender.send_sec + (time.monotonic() - send_started)

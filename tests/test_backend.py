@@ -41,8 +41,8 @@ import httpx  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from agent.schemas import (  # noqa: E402
-    AgentResponse, AgentResult, AgentState, Attachment, CurrentTopic, Message,
-    StepOption, TopicOption,
+    AgentResponse, AgentResult, AgentState, Attachment, CurrentTopic, FaqButton,
+    FaqPage, Message, StepOption, TopicOption,
 )
 from backend.app.config import BackendSettings  # noqa: E402
 from backend.app.main import create_app  # noqa: E402
@@ -267,6 +267,7 @@ class FakeAgent:
     async def process(
         self, message: str, history: list[Message], state: dict, *,
         selected_topic=None, selected_step=None, clarification=None, request_id=None,
+        faq_id=None,
     ) -> AgentResult:
         self.started.append(time.monotonic())
         self.calls.append((message, list(history), copy.deepcopy(state)))
@@ -275,6 +276,7 @@ class FakeAgent:
             "selected_step": selected_step,
             "clarification": clarification,
             "request_id": request_id,
+            "faq_id": faq_id,
         })
         if self._delay:
             await asyncio.sleep(self._delay)
@@ -885,8 +887,10 @@ class FakeStreamAgent(FakeAgent):
 
     async def process_stream(
         self, message, history, state, *, selected_topic=None, selected_step=None,
-        clarification=None, request_id=None,
+        clarification=None, request_id=None, faq_id=None,
     ):
+        import inspect
+
         self.started.append(time.monotonic())
         self.calls.append((message, list(history), copy.deepcopy(state)))
         self.extra_calls.append({
@@ -894,8 +898,13 @@ class FakeStreamAgent(FakeAgent):
             "selected_step": selected_step,
             "clarification": clarification,
             "request_id": request_id,
+            "faq_id": faq_id,
         })
-        async for event in self._stream_handler(message, history, state, selected_topic, clarification):
+        params = inspect.signature(self._stream_handler).parameters
+        args = [message, history, state, selected_topic, clarification]
+        if len(params) >= 6:
+            args.append(faq_id)
+        async for event in self._stream_handler(*args):
             yield event
         self.finished.append(time.monotonic())
 
@@ -921,7 +930,7 @@ CLARIFY_OPTIONS = [
 ]
 
 
-def _stream_events(blocks, *, state=None, attachments=None, follow_up_options=None, follow_up_steps=None):
+def _stream_events(blocks, *, state=None, attachments=None, follow_up_options=None, follow_up_steps=None, faq_buttons=None):
     events = []
     for block in blocks:
         if block["type"] == "text":
@@ -940,6 +949,7 @@ def _stream_events(blocks, *, state=None, attachments=None, follow_up_options=No
         attachments=list(attachments or []),
         follow_up_options=list(follow_up_options or []),
         follow_up_steps=list(follow_up_steps or []),
+        faq_buttons=list(faq_buttons or []),
         state=state or AgentState(),
     )
     events.append({"type": "result", "result": result.model_dump()})
@@ -1520,6 +1530,158 @@ def step_button_shows_note_keeps_history_and_passes_selected_step() -> None:
         assert ("user", note) in [(kind, text) for _, kind, text in store.messages], store.messages
         assert store.clarifications[row["id"]]["status"] == "consumed"
         assert (CHAT_ID, row["message_id"]) in telegram.markups_removed
+
+
+@test
+def faq_button_opens_ready_answer_and_shows_step_buttons() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        store = FakeStore()
+        telegram = FakeTelegram([[_callback_update(1, "faq:7", message_id=555)]])
+        pages: list[tuple[int, int]] = []
+
+        async def handler(message, history, state, selected_topic, clarification, faq_id):
+            assert faq_id == 7, faq_id
+            assert message == "", message
+            for event in _stream_events(
+                [{"type": "text", "content": "Готовый ответ по шагу."}],
+                state=AgentState(current_topic=CurrentTopic(title="Процесс", process_id=4)),
+                faq_buttons=[
+                    FaqButton(faq_id=8, label="Шаг 1. Открыть журнал"),
+                    FaqButton(faq_id=9, label="Шаг 2. Заполнить шапку"),
+                    FaqButton(process_id=4, page=1, label="→ Далее"),
+                ],
+            ):
+                yield event
+
+        class FaqAgent(FakeStreamAgent):
+            async def faq_page(self, process_id: int, page: int = 0):
+                pages.append((process_id, page))
+                return FaqPage(
+                    process_id=process_id,
+                    page=page,
+                    pages=2,
+                    buttons=[
+                        FaqButton(faq_id=10, label="Шаг 11. Последний шаг"),
+                        FaqButton(process_id=process_id, page=0, label="← Назад"),
+                    ],
+                )
+
+        agent = FaqAgent(handler)
+        app = _run_polling(_settings(tmp_path), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: any(x[0] == "message" and x[2] == "Готовый ответ по шагу." for x in telegram.sent))
+            _wait_until(lambda: any(
+                markup and len(markup["inline_keyboard"]) >= 2
+                for _, _, markup in telegram.edited_markups
+            ))
+            markup = next(
+                markup for _, _, markup in telegram.edited_markups
+                if markup and len(markup["inline_keyboard"]) >= 2
+            )
+            rows = markup["inline_keyboard"]
+            assert rows[0][0]["callback_data"] == "faq:8", rows
+            assert rows[1][0]["callback_data"] == "faq:9", rows
+            assert rows[2][0]["callback_data"] == "faqpg:4:1", rows
+            # клавиатура исходного сообщения снята, callback подтверждён
+            assert (CHAT_ID, 555) in telegram.markups_removed, telegram.markups_removed
+            assert telegram.callback_answers, telegram.callback_answers
+            assert agent.calls[0][0] == "" and agent.extra_calls[0]["faq_id"] == 7
+            # ответ готового FAQ сохраняется как assistant (пользовательского сообщения нет)
+            assert store.messages == [(CHAT_ID, "assistant", "Готовый ответ по шагу.")], store.messages
+
+            # нажатие стрелки перелистывает кнопки без вызова агента
+            telegram.batches.append([_callback_update(10, "faqpg:4:1", message_id=777)])
+            _wait_until(lambda: pages == [(4, 1)])
+            _wait_until(lambda: any(
+                markup and any(
+                    btn["callback_data"] == "faq:10"
+                    for row in markup["inline_keyboard"] for btn in row
+                )
+                for _, message_id, markup in telegram.edited_markups if message_id == 777
+            ))
+            page_markup = next(
+                markup for _, message_id, markup in telegram.edited_markups
+                if message_id == 777 and markup
+            )
+            assert page_markup["inline_keyboard"][0][0]["callback_data"] == "faq:10"
+            assert page_markup["inline_keyboard"][1][0]["callback_data"] == "faqpg:4:0"
+            client.get("/health")
+
+        assert len(agent.calls) == 1, agent.calls
+        assert len(telegram.callback_answers) >= 2, telegram.callback_answers
+
+
+@test
+def faq_step_button_shows_note_other_steps_and_excludes_current_on_pages() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        store = FakeStore()
+        telegram = FakeTelegram([[_callback_update(1, "faq:7", message_id=555)]])
+        pages: list[tuple[int, int, int | None]] = []
+
+        async def handler(message, history, state, selected_topic, clarification, faq_id):
+            assert faq_id == 7, faq_id
+            yield {"type": "note", "text": "Вы выбрали шаг 2. Заполнить шапку"}
+            for event in _stream_events(
+                [{"type": "text", "content": "Полный структурированный ответ по шагу."}],
+                state=AgentState(current_topic=CurrentTopic(title="Процесс", process_id=4)),
+                faq_buttons=[
+                    FaqButton(faq_id=8, label="Шаг 1. Открыть журнал"),
+                    FaqButton(faq_id=9, label="Шаг 3. Проверить документ"),
+                    FaqButton(process_id=4, page=1, label="▶", exclude_step_id=22),
+                ],
+            ):
+                yield event
+
+        class FaqAgent(FakeStreamAgent):
+            async def faq_page(self, process_id: int, page: int = 0, exclude_step_id: int | None = None):
+                pages.append((process_id, page, exclude_step_id))
+                return FaqPage(
+                    process_id=process_id,
+                    page=page,
+                    pages=2,
+                    buttons=[FaqButton(faq_id=11, label="Шаг 4. Последний")],
+                    exclude_step_id=exclude_step_id,
+                )
+
+        agent = FaqAgent(handler)
+        app = _run_polling(_settings(tmp_path), telegram, store, agent)
+        with TestClient(app) as client:
+            _wait_until(lambda: any(x[0] == "message" and x[2] == "Полный структурированный ответ по шагу." for x in telegram.sent))
+            _wait_until(lambda: any(
+                markup and any(btn["callback_data"] == "faq:8" for row in markup["inline_keyboard"] for btn in row)
+                for _, _, markup in telegram.edited_markups
+            ))
+            texts = [text for kind, _, text in telegram.sent if kind == "message"]
+            note_pos = texts.index("Вы выбрали шаг 2. Заполнить шапку")
+            answer_pos = texts.index("Полный структурированный ответ по шагу.")
+            assert note_pos < answer_pos, texts
+            markup = next(
+                markup for _, _, markup in telegram.edited_markups
+                if markup and any(btn["callback_data"] == "faq:8" for row in markup["inline_keyboard"] for btn in row)
+            )
+            callbacks = [btn["callback_data"] for row in markup["inline_keyboard"] for btn in row]
+            assert "faq:8" in callbacks and "faq:9" in callbacks, callbacks
+            assert "faq:7" not in callbacks, callbacks
+            assert "faqpg:4:1:22" in callbacks, callbacks
+            assert store.messages == [
+                (CHAT_ID, "user", "Вы выбрали шаг 2. Заполнить шапку"),
+                (CHAT_ID, "assistant", "Полный структурированный ответ по шагу."),
+            ], store.messages
+
+            telegram.batches.append([_callback_update(10, "faqpg:4:1:22", message_id=777)])
+            _wait_until(lambda: pages == [(4, 1, 22)])
+            _wait_until(lambda: any(
+                markup and message_id == 777 and any(
+                    btn["callback_data"] == "faq:11"
+                    for row in markup["inline_keyboard"] for btn in row
+                )
+                for _, message_id, markup in telegram.edited_markups
+            ))
+            client.get("/health")
+
+        assert len(agent.calls) == 1, agent.calls
 
 
 def main() -> int:

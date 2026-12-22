@@ -21,12 +21,14 @@ from pydantic import BaseModel, Field
 from agent import tracing
 from agent.agent import DocAgent, warmup
 from agent.errors import AgentError
+from agent.faq import FAQ_UNAVAILABLE_MESSAGE, FAQService
 from agent.router import MessageRouter, RouterDecision, log_routing
 from agent.schemas import (
     AgentMetrics,
     AgentResult,
     AgentState,
     ClarificationContext,
+    FaqPage,
     ImageBlock,
     Message,
     RoutingInfo,
@@ -55,6 +57,15 @@ class ProcessRequest(BaseModel):
     selected_topic: SelectedTopic | None = None
     selected_step: SelectedStep | None = None
     clarification: ClarificationContext | None = None
+    faq_id: int | None = None
+
+
+class FaqPageRequest(BaseModel):
+    """Запрос следующей страницы кнопок шагов для готового ответа FAQ."""
+
+    process_id: int
+    page: int = 0
+    exclude_step_id: int | None = None
 
 
 def setup_logging(level: str) -> None:
@@ -136,6 +147,43 @@ def build_app(
         log_routing(result.routing)
         return result
 
+    def _faq_service() -> FAQService | None:
+        app_router: MessageRouter | None = getattr(app.state, "router", None)
+        service = getattr(app_router, "_faq", None) if app_router is not None else None
+        return service if isinstance(service, FAQService) else service
+
+    def _open_faq_result(faq_id: int, request_id: str) -> AgentResult:
+        service = _faq_service()
+        if service is None:
+            result = AgentResult(
+                status="not_found",
+                message=FAQ_UNAVAILABLE_MESSAGE,
+                metrics=AgentMetrics(),
+            )
+        else:
+            try:
+                result = service.open(faq_id)
+            except Exception:  # noqa: BLE001 — ошибка FAQ не должна ломать открытие кнопки
+                log.exception("FAQ: не удалось открыть запись %s", faq_id)
+                result = AgentResult(
+                    status="not_found",
+                    message=FAQ_UNAVAILABLE_MESSAGE,
+                    metrics=AgentMetrics(),
+                )
+        if result.metrics is None:
+            result.metrics = AgentMetrics()
+        result.routing = RoutingInfo(
+            request_id=request_id,
+            reason="faq",
+            validation_result="",
+            faq_id=faq_id,
+            similarity=None,
+            agent_called=False,
+            timings={},
+        )
+        log_routing(result.routing)
+        return result
+
     async def _route(
         message: str,
         state: AgentState | None,
@@ -154,10 +202,16 @@ def build_app(
     async def process(request: ProcessRequest, x_api_key: str | None = Header(default=None)) -> AgentResult:
         _check_api_key(x_api_key)
         doc_agent: DocAgent = app.state.agent
-        if not request.message.strip() and getattr(app.state, "router", None) is None:
+        if (
+            not request.message.strip()
+            and request.faq_id is None
+            and getattr(app.state, "router", None) is None
+        ):
             raise HTTPException(status_code=422, detail="Сообщение не должно быть пустым")
         request_id = _resolve_request_id(request.request_id)
         try:
+            if request.faq_id is not None:
+                return await asyncio.to_thread(_open_faq_result, request.faq_id, request_id)
             decision = await _route(
                 request.message, request.state, selected_step=request.selected_step
             )
@@ -195,6 +249,8 @@ def build_app(
         def _result_events(result: AgentResult) -> list[dict]:
             events: list[dict] = []
             has_text = False
+            if result.faq_note:
+                events.append({"type": "note", "text": result.faq_note})
             for block in result.content:
                 if isinstance(block, TextBlock):
                     has_text = True
@@ -234,9 +290,16 @@ def build_app(
 
         async def event_stream() -> AsyncIterator[str]:
             try:
+                if request.faq_id is not None:
+                    faq_result = await asyncio.to_thread(
+                        _open_faq_result, request.faq_id, request_id
+                    )
+                    for event in _result_events(faq_result):
+                        yield json.dumps(event, ensure_ascii=False) + "\n"
+                    return
                 decision = await _route(
-                request.message, request.state, selected_step=request.selected_step
-            )
+                    request.message, request.state, selected_step=request.selected_step
+                )
                 if decision is not None and decision.result is not None:
                     result = _apply_routing(decision.result, decision, request_id)
                     for event in _result_events(result):
@@ -301,6 +364,39 @@ def build_app(
             media_type="application/x-ndjson",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    @app.post("/faq/page", response_model=FaqPage)
+    async def faq_page(
+        request: FaqPageRequest, x_api_key: str | None = Header(default=None)
+    ) -> FaqPage:
+        """Страница кнопок шагов процесса для перелистывания готового ответа FAQ."""
+        _check_api_key(x_api_key)
+        empty = FaqPage(
+            process_id=request.process_id,
+            page=0,
+            pages=0,
+            buttons=[],
+            exclude_step_id=request.exclude_step_id,
+        )
+        agent_method = getattr(app.state.agent, "faq_page", None)
+        if callable(agent_method):
+            if request.exclude_step_id is not None:
+                return await agent_method(
+                    request.process_id, request.page, request.exclude_step_id
+                )
+            return await agent_method(request.process_id, request.page)
+        service = _faq_service()
+        if service is None or not getattr(app.state.settings, "faq_enabled", True):
+            return empty
+        try:
+            return await asyncio.to_thread(
+                service.page, request.process_id, request.page, request.exclude_step_id
+            )
+        except (KeyError, ValueError):
+            return empty
+        except Exception as exc:  # noqa: BLE001
+            log.exception("Ошибка получения страницы FAQ")
+            raise HTTPException(status_code=503, detail=f"Ошибка FAQ: {exc}") from exc
 
     return app
 

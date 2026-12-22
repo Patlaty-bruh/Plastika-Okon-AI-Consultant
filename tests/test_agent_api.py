@@ -51,6 +51,25 @@ def _client(agent: FakeDocAgent) -> TestClient:
     return TestClient(build_app(agent=agent, settings=Settings()))
 
 
+class FakePageAgent(FakeDocAgent):
+    def __init__(self) -> None:
+        super().__init__()
+        self.page_calls: list[tuple[int, int]] = []
+
+    async def faq_page(self, process_id: int, page: int = 0):
+        self.page_calls.append((process_id, page))
+        from agent.schemas import FaqButton, FaqPage
+        return FaqPage(
+            process_id=process_id,
+            page=page,
+            pages=2,
+            buttons=[
+                FaqButton(faq_id=10, label="Шаг 11. Последний шаг"),
+                FaqButton(process_id=process_id, page=0, label="← Назад"),
+            ],
+        )
+
+
 @test
 def health_returns_ok() -> None:
     with _client(FakeDocAgent()) as client:
@@ -151,6 +170,21 @@ def process_stream_returns_ndjson_events() -> None:
     assert events[0]["type"] == "text_start"
     assert "".join(e.get("text", "") for e in events if e["type"] == "text_delta") == "Поток ответа"
     assert events[-1]["result"]["status"] == "success"
+
+@test
+def faq_page_returns_step_buttons_for_requested_page() -> None:
+    fake = FakePageAgent()
+    with _client(fake) as client:
+        response = client.post("/faq/page", json={"process_id": 4, "page": 1})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["process_id"] == 4 and body["page"] == 1, body
+    assert body["pages"] == 2, body
+    assert body["buttons"][0]["faq_id"] == 10, body
+    assert body["buttons"][1]["page"] == 0, body
+    assert fake.page_calls == [(4, 1)], fake.page_calls
+    assert not fake.calls, fake.calls
+
 
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
