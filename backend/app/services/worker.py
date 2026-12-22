@@ -435,6 +435,7 @@ class MessageWorker:
                 selected_topic=item.selected_topic,
                 selected_step=item.selected_step,
                 clarification=clarification,
+                request_id=record.request_id if record is not None else None,
             ):
                 kind = event.get("type")
                 if kind == "text_start":
@@ -504,6 +505,7 @@ class MessageWorker:
                 selected_topic=item.selected_topic,
                 selected_step=item.selected_step,
                 clarification=clarification,
+                request_id=record.request_id if record is not None else None,
             )
         except AgentClientError as exc:
             await self._fail_agent(
@@ -578,9 +580,21 @@ class MessageWorker:
     ) -> None:
         if record is not None:
             record.agent_sec = agent_sec
+            routing = getattr(result, "routing", None)
+            if routing is not None:
+                record.routing = routing.model_dump()
+            reason = getattr(routing, "reason", None)
+            if reason == "invalid":
+                subtitle = "Сообщение отклонено валидатором"
+            elif reason == "direct_response":
+                subtitle = "Готовый ответ (правило обработки сообщений)"
+            elif reason == "faq":
+                subtitle = "Ответ из FAQ"
+            else:
+                subtitle = "SearchPlan сформирован · ответ получен"
             record.stages.append(
                 make_stage(
-                    "rag_agent", "SearchPlan сформирован · ответ получен", agent_sec,
+                    "rag_agent", subtitle, agent_sec,
                     started_at=record.started_at, finished_at=utcnow(),
                 )
             )

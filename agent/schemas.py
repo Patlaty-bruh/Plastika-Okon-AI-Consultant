@@ -182,6 +182,19 @@ class Attachment(BaseModel):
     description: str | None = None
 
 
+class RoutingInfo(BaseModel):
+    """Метаданные маршрутизации сообщения (до вызова основного Agent)."""
+
+    request_id: str
+    reason: Literal["invalid", "direct_response", "direct_agent", "faq", "agent_fallback"]
+    validation_result: str = ""
+    faq_id: int | None = None
+    similarity: float | None = None
+    agent_called: bool = False
+    timings: dict[str, float] = Field(default_factory=dict)
+    error: str | None = None
+
+
 class AgentMetrics(BaseModel):
     """Метрики обработки сообщения: LLM, поиск по БД, токены, ссылка на трассу Opik."""
 
@@ -210,13 +223,12 @@ class AgentResult(BaseModel):
     follow_up_options: list[str] = Field(default_factory=list)
     # структурированные кнопки-шаги: процесс + номер шага + подпись
     follow_up_steps: list[StepOption] = Field(default_factory=list)
-    # структурированные кнопки-шаги: процесс + номер шага + подпись
-    follow_up_steps: list[StepOption] = Field(default_factory=list)
     images: list[ImageAsset] = Field(default_factory=list)
     # исходные документы процесса (прикладываются только к вопросу о процессе в целом)
     attachments: list[Attachment] = Field(default_factory=list)
     state: AgentState = Field(default_factory=AgentState)
     metrics: AgentMetrics | None = None
+    routing: RoutingInfo | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump()

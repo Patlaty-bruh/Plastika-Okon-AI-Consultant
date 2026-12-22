@@ -53,8 +53,11 @@ CREATE TABLE IF NOT EXISTS request_log (
     tokens_out         INTEGER DEFAULT 0,
     opik_trace_id      TEXT,
     attachments_count  INTEGER DEFAULT 0,
+    routing            JSONB,
     stages             JSONB NOT NULL DEFAULT '[]'::jsonb
 );
+
+ALTER TABLE request_log ADD COLUMN IF NOT EXISTS routing JSONB;
 
 CREATE INDEX IF NOT EXISTS idx_request_log_received ON request_log (received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_request_log_user ON request_log (user_id, received_at DESC);
@@ -222,7 +225,8 @@ class AdminStore:
             "request_id", "chat_id", "user_id", "user_name", "username", "message", "status",
             "agent_status", "error", "received_at", "queued_at", "started_at", "finished_at",
             "duration_sec", "queue_wait_sec", "agent_sec", "send_sec", "db_sec", "llm_sec",
-            "llm_calls", "tokens_in", "tokens_out", "opik_trace_id", "attachments_count", "stages",
+            "llm_calls", "tokens_in", "tokens_out", "opik_trace_id", "attachments_count",
+            "routing", "stages",
         )
         values = []
         for column in columns:
@@ -231,6 +235,10 @@ class AdminStore:
                 from psycopg.types.json import Jsonb
 
                 value = Jsonb(value or [])
+            elif column == "routing":
+                from psycopg.types.json import Jsonb
+
+                value = Jsonb(value) if value is not None else None
             values.append(value)
         placeholders = ", ".join(["%s"] * len(columns))
         with self._connect() as conn:

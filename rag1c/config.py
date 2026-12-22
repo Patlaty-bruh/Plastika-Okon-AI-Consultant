@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     embedding_dtype: str = "float32"
     embedding_batch_size: int = 8
     query_instruction: str = QUERY_INSTRUCTION
+    # Небольшой LRU-кэш embeddings запросов: один и тот же текст (FAQ → fallback в Agent)
+    # не эмбеддится повторно; 0 — кэш выключен.
+    embedding_query_cache_size: int = 256
 
     chunk_merge_threshold: float = 0.35
     chunk_max_chars: int = 1200
@@ -56,6 +59,17 @@ class Settings(BaseSettings):
     search_hybrid_enabled: bool = True
     # Вес ключевого поиска в итоговой релевантности: лучший ключевой результат получает этот балл.
     search_lexical_weight: float = 0.85
+
+    # FAQ-маршрутизация до основного RAG-агента. Порог и запас неоднозначности
+    # настраиваются по результатам тестирования на реальных вопросах.
+    faq_enabled: bool = True
+    faq_min_similarity: float = 0.65
+    faq_ambiguity_margin: float = 0.03
+    faq_search_limit: int = 5
+
+    # Валидатор сообщений (мусор не должен доходить до embeddings/LLM).
+    message_max_chars: int = 2000
+    message_max_repeat_run: int = 8
 
     log_level: str = "INFO"
 

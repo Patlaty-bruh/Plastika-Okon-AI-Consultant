@@ -507,6 +507,128 @@ class KnowledgeStore:
         ]
         return [dict(zip(keys, r)) for r in rows]
 
+
+    # ---------- FAQ ----------
+
+    @staticmethod
+    def _faq_dict(row: tuple, keys: list[str]) -> dict:
+        data = dict(zip(keys, row))
+        embedding = data.get("embedding")
+        if embedding is not None:
+            # pgvector возвращает свой Vector (не итерируемый напрямую)
+            if hasattr(embedding, "to_list"):
+                embedding = embedding.to_list()
+            elif hasattr(embedding, "tolist"):
+                embedding = embedding.tolist()
+            data["embedding"] = [float(value) for value in embedding]
+        return data
+
+    _FAQ_KEYS = [
+        "id", "question", "answer", "level", "process_id", "step_id", "embedding", "is_active",
+    ]
+
+    def create_faq(
+        self,
+        question: str,
+        answer: str,
+        level: str,
+        process_id: int,
+        step_id: int | None,
+        embedding: np.ndarray,
+    ) -> dict:
+        row = self._conn.execute(
+            """
+            INSERT INTO faq_entries
+                (question, answer, level, process_id, step_id, embedding, is_active, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, TRUE, now())
+            RETURNING id, question, answer, level, process_id, step_id, embedding, is_active
+            """,
+            (
+                question, answer, level, process_id, step_id,
+                np.asarray(embedding, dtype=np.float32),
+            ),
+        ).fetchone()
+        assert row is not None
+        return self._faq_dict(row, self._FAQ_KEYS)
+
+    def get_faq(self, faq_id: int) -> dict | None:
+        row = self._conn.execute(
+            """
+            SELECT id, question, answer, level, process_id, step_id, embedding, is_active
+            FROM faq_entries WHERE id = %s
+            """,
+            (faq_id,),
+        ).fetchone()
+        return self._faq_dict(row, self._FAQ_KEYS) if row else None
+
+    def list_faq(self, *, active_only: bool = False) -> list[dict]:
+        sql = (
+            "SELECT id, question, answer, level, process_id, step_id, embedding, is_active "
+            "FROM faq_entries"
+        )
+        if active_only:
+            sql += " WHERE is_active"
+        sql += " ORDER BY id"
+        rows = self._conn.execute(sql).fetchall()
+        return [self._faq_dict(row, self._FAQ_KEYS) for row in rows]
+
+    def update_faq(self, faq_id: int, fields: dict) -> dict | None:
+        allowed = {
+            "question", "answer", "level", "process_id", "step_id", "is_active", "embedding",
+        }
+        assignments: list[str] = []
+        values: list[object] = []
+        for key, value in fields.items():
+            if key not in allowed:
+                raise ValueError(f"Недопустимое поле FAQ: {key}")
+            if key == "embedding" and value is not None:
+                value = np.asarray(value, dtype=np.float32)
+            assignments.append(f"{key} = %s")
+            values.append(value)
+        if not assignments:
+            return self.get_faq(faq_id)
+        assignments.append("updated_at = now()")
+        values.append(faq_id)
+        row = self._conn.execute(
+            f"""
+            UPDATE faq_entries SET {', '.join(assignments)}
+            WHERE id = %s
+            RETURNING id, question, answer, level, process_id, step_id, embedding, is_active
+            """,
+            values,
+        ).fetchone()
+        return self._faq_dict(row, self._FAQ_KEYS) if row else None
+
+    def set_faq_active(self, faq_id: int, active: bool) -> dict | None:
+        row = self._conn.execute(
+            """
+            UPDATE faq_entries SET is_active = %s, updated_at = now()
+            WHERE id = %s
+            RETURNING id, question, answer, level, process_id, step_id, embedding, is_active
+            """,
+            (bool(active), faq_id),
+        ).fetchone()
+        return self._faq_dict(row, self._FAQ_KEYS) if row else None
+
+    def search_faq(self, query_vec: np.ndarray, limit: int = 5) -> list[dict]:
+        vec = np.asarray(query_vec, dtype=np.float32)
+        rows = self._conn.execute(
+            """
+            SELECT id, question, answer, level, process_id, step_id, is_active,
+                   1 - (embedding <=> %s) AS similarity
+            FROM faq_entries
+            WHERE is_active AND embedding IS NOT NULL
+            ORDER BY embedding <=> %s
+            LIMIT %s
+            """,
+            (vec, vec, limit),
+        ).fetchall()
+        keys = [
+            "id", "question", "answer", "level", "process_id", "step_id", "is_active",
+            "similarity",
+        ]
+        return [dict(zip(keys, row)) for row in rows]
+
     def stats(self) -> dict[str, int]:
         row = self._conn.execute(
             """

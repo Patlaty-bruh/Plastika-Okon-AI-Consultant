@@ -16,7 +16,9 @@ rag1c/store.py          PostgreSQL + pgvector: схема, запись, пои�
 rag1c/retrieval.py      retrieval: структурированный результат поиска (overview/step/detail)
 rag1c/pipeline.py       индексация документов (идемпотентно по hash файла)
 agent/                  диалоговый RAG-агент (анализ, план поиска, ответ)
-agent/api.py            HTTP API агента: POST /process, GET /health
+agent/router.py         быстрый слой до Agent: валидатор, intent-правила, FAQ, fallback
+agent/faq.py            FAQ-записи процессов/шагов, поиск и сборка вложений
+agent/api.py            HTTP API агента: POST /process, POST /process/stream, GET /health
 agent/Dockerfile        образ сервиса agent
 backend/                Telegram-шлюз (FastAPI): Long Polling → очередь → агент → ответы и вложения
 backend/app/config.py   настройки backend'а (Telegram, AGENT_URL, БД, пути базы знаний)
@@ -31,6 +33,7 @@ tests/test_retrieval.py сценарий проверки retrieval (без pyte
 tests/test_agent.py     сценарии диалогового агента (заглушки LLM/retrieval)
 tests/test_agent_api.py HTTP-слой агента
 tests/test_backend.py   Telegram-шлюз (заглушки Telegram/агента/хранилища)
+tests/test_router.py    валидатор, intent-правила, FAQ, fallback, API роутера
 data/images/            извлечённые изображения (по папке на документ)
 logs/rag.log            лог
 ```
@@ -429,6 +432,60 @@ docker compose logs -f agent      rem RAG-агент
 - `search-chunk "какое подразделение указать в шапке документа"` → чанк шага «Заполнить шапку и
   указать цех-получатель» (и чанк шага «Проверить документ перед проведением») с id шага и процесса.
 - Повторный `index` без `--force`: «обработано: 0; пропущено (без изменений): 2».
+
+## Быстрые ответы FAQ перед RAG Agent
+
+Каждое сообщение перед основным агентом проходит `MessageRouter` (`agent/router.py`):
+
+1. **MessageValidator** — пустое сообщение, только пробелы/спецсимволы, длина больше
+   `MESSAGE_MAX_CHARS=2000`, повторы символов/фрагментов. Короткие продолжения («да», «нет»,
+   «шаг 5», «подробнее») валидны. Невалидное сообщение получает короткий ответ без embeddings и LLM.
+2. **IntentRules** — простые правила без NLU:
+   - `direct_response`: приветствия, «как дела», «спасибо» → готовый ответ, без embeddings и Agent;
+   - `direct_agent`: «да», «нет», «ага», «подробнее», «а как это сделать», «а дальше», «а если»,
+     «шаг 5», «подробнее про пятый шаг», «я имел в виду другое» → сразу Agent с историей и State,
+     FAQ-поиск не выполняется.
+3. **FAQService** (`agent/faq.py`) — один embedding сообщения и семантический поиск по `faq_entries`.
+   Уверенное совпадение (similarity ≥ `FAQ_MIN_SIMILARITY=0.65`) и однозначное (отрыв от второго
+   результата ≥ `FAQ_AMBIGUITY_MARGIN=0.03`) → готовый ответ без вызова Agent и LLM. Слабый или
+   неоднозначный результат → исходное сообщение передаётся Agent.
+4. **Fallback** — все остальные валидные сообщения обрабатываются существующим Agent.
+   Embedding исходного сообщения кэшируется (LRU `EMBEDDING_QUERY_CACHE_SIZE=256`) и при переходе
+   FAQ → Agent переиспользуется, если Agent вычисляет embedding того же текста.
+
+FAQ хранится в `faq_entries` (`id`, `question`, `answer`, `level` = `process|step`, `process_id`,
+`step_id`, `embedding`, `is_active`). Документация не дублируется:
+
+- `process`: ответ собирается из описания процесса и его шагов; вложение — исходный `.docx` из `processes`
+  (если файла нет — ответ отправляется без файла);
+- `step`: ответ из названия и краткого описания шага; изображения берутся из `images` по `step_id`
+  в порядке `order_number`, отсутствующие файлы пропускаются; документ процесса к шагу не прикладывается.
+
+Управление FAQ (миграция `003_faq.sql` применяется `init-db` / `index`):
+
+```bat
+rem добавить вопрос о процессе/шаге (готовый ответ соберётся из документации)
+.venv\Scripts\python main.py faq-add "Как оформить производство без заказа?" --process-id 4
+.venv\Scripts\python main.py faq-add "Как заполнить пятый шаг?" --process-id 4 --step-id 42
+rem свой текст ответа
+.venv\Scripts\python main.py faq-add "Вопрос" --process-id 4 --answer "Готовый ответ"
+rem изменить вопрос (embedding пересчитается) или только ответ (без пересчёта)
+.venv\Scripts\python main.py faq-update 1 --question "Новый вопрос"
+.venv\Scripts\python main.py faq-update 1 --answer "Новый ответ"
+rem отключить/включить запись
+.venv\Scripts\python main.py faq-update 1 --inactive
+.venv\Scripts\python main.py faq-update 1 --active
+rem список, проверка поиска, пересборка ответов после изменения документации
+.venv\Scripts\python main.py faq-list
+.venv\Scripts\python main.py faq-list --query "Как оформить производство?"
+.venv\Scripts\python main.py faq-rebuild --id 1
+```
+
+Порог `FAQ_MIN_SIMILARITY` и отступ неоднозначности `FAQ_AMBIGUITY_MARGIN` настраиваются в `.env`
+по результатам тестирования на реальных вопросах. Для каждого запроса фиксируются `request_id`,
+причина (`invalid`, `direct_response`, `direct_agent`, `faq`, `agent_fallback`), результат валидации,
+`faq_id`, similarity, факт вызова Agent и время этапов: запись `routing` сохраняется в
+`request_log` (видно в трассировке админ-панели) и дублируется в лог `Route request_id=...`.
 
 ## Уточнение темы, блоки ответа и стриминг
 

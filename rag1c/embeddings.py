@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +20,9 @@ class Embedder:
         self._settings = settings
         self._model = None
         self.model_name = settings.embedding_model
+        self._query_cache: OrderedDict[str, np.ndarray] = OrderedDict()
+        self._query_cache_limit = max(0, int(settings.embedding_query_cache_size))
+        self._query_cache_lock = threading.Lock()
 
     # ---------- инфо о модели ----------
 
@@ -74,17 +79,63 @@ class Embedder:
     def embed_query(self, text: str) -> np.ndarray:
         return self.embed_queries([text])[0]
 
+    def _cache_get(self, text: str) -> np.ndarray | None:
+        if self._query_cache_limit <= 0:
+            return None
+        with self._query_cache_lock:
+            vector = self._query_cache.get(text)
+            if vector is not None:
+                self._query_cache.move_to_end(text)
+            return vector
+
+    def _cache_put(self, items: list[tuple[str, np.ndarray]]) -> None:
+        if self._query_cache_limit <= 0 or not items:
+            return
+        with self._query_cache_lock:
+            for text, vector in items:
+                self._query_cache[text] = vector
+                self._query_cache.move_to_end(text)
+                while len(self._query_cache) > self._query_cache_limit:
+                    self._query_cache.popitem(last=False)
+
     def embed_queries(self, texts: list[str]) -> np.ndarray:
-        """Векторы нескольких запросов одним вызовом модели (батч вместо N вызовов)."""
+        """Векторы нескольких запросов одним вызовом модели (батч вместо N вызовов).
+
+        Найденные в LRU-кэше запросы повторно не кодируются: это позволяет переиспользовать
+        embedding исходного сообщения при переходе FAQ → основной Agent.
+        """
         if not texts:
             return np.zeros((0, self.dimension), dtype=np.float32)
-        prefixed = [self._settings.query_instruction + text for text in texts]
-        vecs = self.model.encode(
-            prefixed,
-            normalize_embeddings=True,
-            show_progress_bar=False,
-        )
-        return np.asarray(vecs, dtype=np.float32)
+
+        cached: dict[str, np.ndarray] = {}
+        missing: list[str] = []
+        for text in texts:
+            vector = cached.get(text)
+            if vector is None:
+                vector = self._cache_get(text)
+            if vector is not None:
+                cached[text] = vector
+            elif text not in missing:
+                missing.append(text)
+
+        computed: dict[str, np.ndarray] = {}
+        if missing:
+            prefixed = [self._settings.query_instruction + text for text in missing]
+            vecs = self.model.encode(
+                prefixed,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
+            arr = np.asarray(vecs, dtype=np.float32)
+            for text, vector in zip(missing, arr):
+                computed[text] = vector
+            self._cache_put([(text, computed[text]) for text in missing])
+
+        result = [
+            cached[text] if text in cached else computed[text]
+            for text in texts
+        ]
+        return np.asarray(result, dtype=np.float32)
 
     def warmup(self) -> None:
         """Загрузить модель в память и прогнать короткий запрос (прогрев при старте)."""

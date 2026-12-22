@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -20,13 +21,18 @@ from pydantic import BaseModel, Field
 from agent import tracing
 from agent.agent import DocAgent, warmup
 from agent.errors import AgentError
+from agent.router import MessageRouter, RouterDecision, log_routing
 from agent.schemas import (
+    AgentMetrics,
     AgentResult,
     AgentState,
     ClarificationContext,
+    ImageBlock,
     Message,
+    RoutingInfo,
     SelectedStep,
     SelectedTopic,
+    TextBlock,
 )
 from rag1c.config import Settings
 from rag1c.retrieval import RetrievalError
@@ -42,7 +48,8 @@ NOISY_LOGGERS = (
 class ProcessRequest(BaseModel):
     """Запрос backend'а к агенту (история и state приходят снаружи)."""
 
-    message: str = Field(min_length=1)
+    message: str = ""
+    request_id: str | None = None
     history: list[Message] = Field(default_factory=list)
     state: AgentState | None = None
     selected_topic: SelectedTopic | None = None
@@ -80,19 +87,27 @@ def wait_for_database(settings: Settings, *, timeout: float = 60.0, interval: fl
     raise RuntimeError(f"База знаний недоступна за {timeout:.0f} с: {last_error}")
 
 
-def build_app(agent: DocAgent | None = None, settings: Settings | None = None) -> FastAPI:
-    """Собрать FastAPI-приложение агента (`agent` можно подменить в тестах)."""
+def build_app(
+    agent: DocAgent | None = None,
+    settings: Settings | None = None,
+    router: MessageRouter | None = None,
+) -> FastAPI:
+    """Собрать FastAPI-приложение агента (`agent`/`router` можно подменить в тестах)."""
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app_settings = settings or Settings()
         setup_logging(app_settings.log_level)
+        app_router = router
         if agent is None:
             await asyncio.to_thread(_prepare, app_settings)
             app.state.agent = DocAgent(app_settings)
+            if app_router is None:
+                app_router = MessageRouter(app_settings)
         else:
             app.state.agent = agent
         app.state.settings = app_settings
+        app.state.router = app_router
         log.info("Агент готов принимать запросы")
         try:
             yield
@@ -110,12 +125,45 @@ def build_app(agent: DocAgent | None = None, settings: Settings | None = None) -
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    def _resolve_request_id(raw: str | None) -> str:
+        value = (raw or "").strip()
+        return value or f"req_{uuid.uuid4().hex[:12]}"
+
+    def _apply_routing(result: AgentResult, decision: RouterDecision, request_id: str) -> AgentResult:
+        if result.metrics is None:
+            result.metrics = AgentMetrics()
+        result.routing = decision.routing(request_id)
+        log_routing(result.routing)
+        return result
+
+    async def _route(
+        message: str,
+        state: AgentState | None,
+        *,
+        selected_step: SelectedStep | None = None,
+    ) -> RouterDecision | None:
+        app_router: MessageRouter | None = getattr(app.state, "router", None)
+        if app_router is None:
+            return None
+        # Выбранный кнопкой шаг сразу уходит в Agent: план по нему строится без LLM №1 и FAQ.
+        if selected_step is not None:
+            return None
+        return await app_router.route(message, state=state)
+
     @app.post("/process", response_model=AgentResult)
     async def process(request: ProcessRequest, x_api_key: str | None = Header(default=None)) -> AgentResult:
         _check_api_key(x_api_key)
         doc_agent: DocAgent = app.state.agent
+        if not request.message.strip() and getattr(app.state, "router", None) is None:
+            raise HTTPException(status_code=422, detail="Сообщение не должно быть пустым")
+        request_id = _resolve_request_id(request.request_id)
         try:
-            return await doc_agent.process_message(
+            decision = await _route(
+                request.message, request.state, selected_step=request.selected_step
+            )
+            if decision is not None and decision.result is not None:
+                return _apply_routing(decision.result, decision, request_id)
+            result = await doc_agent.process_message(
                 request.message,
                 history=request.history,
                 state=request.state,
@@ -123,6 +171,9 @@ def build_app(agent: DocAgent | None = None, settings: Settings | None = None) -
                 selected_step=request.selected_step,
                 clarification=request.clarification,
             )
+            if decision is not None:
+                result = _apply_routing(result, decision, request_id)
+            return result
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except AgentError as exc:
@@ -139,8 +190,58 @@ def build_app(agent: DocAgent | None = None, settings: Settings | None = None) -
         _check_api_key(x_api_key)
         doc_agent: DocAgent = app.state.agent
 
+        request_id = _resolve_request_id(request.request_id)
+
+        def _result_events(result: AgentResult) -> list[dict]:
+            events: list[dict] = []
+            has_text = False
+            for block in result.content:
+                if isinstance(block, TextBlock):
+                    has_text = True
+                    text = block.content
+                    events.append({"type": "text_start"})
+                    events.append({"type": "text_delta", "text": text})
+                    events.append({"type": "text_end", "text": text})
+                elif isinstance(block, ImageBlock):
+                    asset = next(
+                        (img for img in result.images if img.image_id == block.image_id), None
+                    )
+                    if asset is not None:
+                        events.append({
+                            "type": "image",
+                            "image_id": asset.image_id,
+                            "path": asset.path,
+                            "description": asset.description,
+                        })
+            if not has_text and result.message.strip():
+                text = result.message
+                events.append({"type": "text_start"})
+                events.append({"type": "text_delta", "text": text})
+                events.append({"type": "text_end", "text": text})
+            events.append({"type": "result", "result": result.model_dump()})
+            return events
+
+        def _event_result(event: dict) -> AgentResult | None:
+            payload = event.get("result")
+            if isinstance(payload, AgentResult):
+                return payload
+            if isinstance(payload, dict):
+                try:
+                    return AgentResult.model_validate(payload)
+                except Exception:  # noqa: BLE001
+                    return None
+            return None
+
         async def event_stream() -> AsyncIterator[str]:
             try:
+                decision = await _route(
+                request.message, request.state, selected_step=request.selected_step
+            )
+                if decision is not None and decision.result is not None:
+                    result = _apply_routing(decision.result, decision, request_id)
+                    for event in _result_events(result):
+                        yield json.dumps(event, ensure_ascii=False) + "\n"
+                    return
                 streamer = getattr(doc_agent, "process_message_stream", None)
                 if streamer is not None:
                     async for event in streamer(
@@ -151,11 +252,17 @@ def build_app(agent: DocAgent | None = None, settings: Settings | None = None) -
                         selected_step=request.selected_step,
                         clarification=request.clarification,
                     ):
-                        if event.get("type") == "result" and hasattr(event.get("result"), "model_dump"):
-                            event = {**event, "result": event["result"].model_dump()}
+                        if event.get("type") == "result":
+                            result = _event_result(event)
+                            if result is not None:
+                                if decision is not None:
+                                    _apply_routing(result, decision, request_id)
+                                event = {**event, "result": result.model_dump()}
+                            elif hasattr(event.get("result"), "model_dump"):
+                                event = {**event, "result": event["result"].model_dump()}
                         yield json.dumps(event, ensure_ascii=False) + "\n"
                 else:
-                    result: AgentResult = await doc_agent.process_message(
+                    result = await doc_agent.process_message(
                         request.message,
                         history=request.history,
                         state=request.state,
@@ -163,6 +270,8 @@ def build_app(agent: DocAgent | None = None, settings: Settings | None = None) -
                         selected_step=request.selected_step,
                         clarification=request.clarification,
                     )
+                    if decision is not None:
+                        result = _apply_routing(result, decision, request_id)
                     yield json.dumps({"type": "result", "result": result.model_dump()}, ensure_ascii=False) + "\n"
             except ValueError as exc:
                 yield json.dumps(

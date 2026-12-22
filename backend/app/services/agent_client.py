@@ -42,12 +42,15 @@ class AgentClient:
         selected_topic: SelectedTopic | dict[str, Any] | None,
         selected_step: SelectedStep | dict[str, Any] | None,
         clarification: ClarificationContext | dict[str, Any] | None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "message": message,
             "history": [m.model_dump() for m in history],
             "state": state or None,
         }
+        if request_id:
+            payload["request_id"] = request_id
         if selected_topic is not None:
             payload["selected_topic"] = (
                 selected_topic.model_dump() if isinstance(selected_topic, SelectedTopic) else selected_topic
@@ -73,9 +76,12 @@ class AgentClient:
         selected_topic: SelectedTopic | dict[str, Any] | None = None,
         selected_step: SelectedStep | dict[str, Any] | None = None,
         clarification: ClarificationContext | dict[str, Any] | None = None,
+        request_id: str | None = None,
     ) -> AgentResult:
         """Отправить сообщение с историей и state, вернуть провалидированный ответ агента."""
-        payload = self._payload(message, history, state, selected_topic, selected_step, clarification)
+        payload = self._payload(
+            message, history, state, selected_topic, selected_step, clarification, request_id
+        )
         try:
             response = await self._client.post("/process", json=payload, headers=self._headers)
         except httpx.HTTPError as exc:
@@ -98,9 +104,12 @@ class AgentClient:
         selected_topic: SelectedTopic | dict[str, Any] | None = None,
         selected_step: SelectedStep | dict[str, Any] | None = None,
         clarification: ClarificationContext | dict[str, Any] | None = None,
+        request_id: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Потоковый вызов агента: события NDJSON (text_start/text_delta/text_end/image/result)."""
-        payload = self._payload(message, history, state, selected_topic, selected_step, clarification)
+        payload = self._payload(
+            message, history, state, selected_topic, selected_step, clarification, request_id
+        )
         try:
             async with self._client.stream(
                 "POST", "/process/stream", json=payload, headers=self._headers

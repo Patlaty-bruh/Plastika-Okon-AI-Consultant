@@ -76,6 +76,7 @@ class RequestRecord:
     tokens_out: int = 0
     opik_trace_id: str | None = None
     attachments_count: int = 0
+    routing: dict[str, Any] | None = None
 
     def to_row(self) -> dict[str, Any]:
         return {
@@ -103,5 +104,6 @@ class RequestRecord:
             "tokens_out": self.tokens_out,
             "opik_trace_id": self.opik_trace_id,
             "attachments_count": self.attachments_count,
+            "routing": self.routing,
             "stages": self.stages,
         }
