@@ -96,6 +96,19 @@ services:
       - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     networks: [internal, outbound]
 
+  ngrok:
+    image: ngrok/ngrok:latest
+    container_name: consultant-ngrok
+    restart: unless-stopped
+    command: ["http", "backend:8000", "--log", "stdout"]
+    environment:
+      NGROK_AUTHTOKEN: ${NGROK_AUTHTOKEN}
+    depends_on:
+      backend:
+        condition: service_healthy
+    # та же outbound-сеть, что у backend: имя backend резолвится, есть выход в интернет
+    networks: [outbound]
+
 networks:
   internal:
     internal: true
