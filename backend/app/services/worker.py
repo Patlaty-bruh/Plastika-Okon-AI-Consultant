@@ -18,6 +18,7 @@ from agent.schemas import (
     FaqButton,
     ImageBlock,
     Message,
+    SelectedStep,
     TextBlock,
     TopicOption,
 )
@@ -54,6 +55,11 @@ def _faq_keyboard(buttons: list[FaqButton]) -> dict[str, Any]:
                 "text": label[:60],
                 "callback_data": f"faq:{int(button.faq_id)}",
             }])
+        elif button.step_id is not None:
+            rows.append([{
+                "text": label[:60],
+                "callback_data": f"faqstep:{int(button.step_id)}",
+            }])
         elif button.process_id is not None and button.page is not None:
             callback_data = f"faqpg:{int(button.process_id)}:{int(button.page)}"
             if button.exclude_step_id is not None:
@@ -61,6 +67,72 @@ def _faq_keyboard(buttons: list[FaqButton]) -> dict[str, Any]:
             navigation.append({
                 "text": label[:60],
                 "callback_data": callback_data,
+            })
+    if navigation:
+        rows.append(navigation)
+    return {"inline_keyboard": rows}
+
+
+def _faq_step_note(step: SelectedStep) -> str:
+    """Короткая пометка о выбранном шаге (как в обычных кнопках шагов)."""
+    title = (step.title or "").strip()
+    if title.lower().startswith("шаг"):
+        return f"Вы выбрали {title[0].lower() + title[1:]}"
+    if step.order_number is not None:
+        return f"Вы выбрали шаг {step.order_number}. {title}"
+    return f"Вы выбрали: {title}"
+
+
+CLARIFICATION_PAGE_SIZE = 10
+
+
+def _clarification_entries(raw_options: list[Any]) -> list[tuple[int, str]]:
+    """(индекс в сохранённом списке, подпись) для валидных вариантов кнопок."""
+    entries: list[tuple[int, str]] = []
+    for index, option in enumerate(raw_options):
+        if isinstance(option, dict):
+            raw_title = option.get("title")
+        else:
+            raw_title = getattr(option, "title", None)
+        if not isinstance(raw_title, str):
+            continue
+        title = " ".join(raw_title.split())
+        if title:
+            entries.append((index, title))
+    return entries
+
+
+def clarification_keyboard(
+    clarification_id: str,
+    raw_options: list[Any],
+    page: int = 0,
+) -> dict[str, Any]:
+    """Inline-клавиатура вариантов уточнения: до 10 кнопок на страницу + стрелки ◀/▶."""
+    entries = _clarification_entries(raw_options)
+    if not entries:
+        return {"inline_keyboard": []}
+    pages = (len(entries) + CLARIFICATION_PAGE_SIZE - 1) // CLARIFICATION_PAGE_SIZE
+    current = max(0, min(int(page), pages - 1))
+    start = current * CLARIFICATION_PAGE_SIZE
+    chunk = entries[start:start + CLARIFICATION_PAGE_SIZE]
+    rows: list[list[dict[str, str]]] = [
+        [{
+            "text": title[:60],
+            "callback_data": f"clr:{clarification_id}:{index}",
+        }]
+        for index, title in chunk
+    ]
+    navigation: list[dict[str, str]] = []
+    if pages > 1:
+        if current > 0:
+            navigation.append({
+                "text": "◀",
+                "callback_data": f"clrpg:{clarification_id}:{current - 1}",
+            })
+        if current < pages - 1:
+            navigation.append({
+                "text": "▶",
+                "callback_data": f"clrpg:{clarification_id}:{current + 1}",
             })
     if navigation:
         rows.append(navigation)
@@ -93,6 +165,7 @@ class IncomingMessage:
     clarification_context: dict[str, Any] | None = None
     faq_id: int | None = None
     faq_page: dict[str, Any] | None = None
+    faq_step: dict[str, Any] | None = None
     callback_message_id: int | None = None
     from_callback: bool = False
 
@@ -355,6 +428,10 @@ class MessageWorker:
             await self._handle_faq_page(item, record)
             return
 
+        if item.faq_step is not None:
+            if not await self._prepare_faq_step(item, record):
+                return
+
         history, state = await asyncio.to_thread(
             self._store.load_dialog, item.chat_id, self._settings.history_limit
         )
@@ -374,6 +451,53 @@ class MessageWorker:
             await self._handle_streaming(item, history, state, clarification, record, agent_started)
         else:
             await self._handle_legacy(item, history, state, clarification, record, agent_started)
+
+    async def _prepare_faq_step(
+        self, item: IncomingMessage, record: RequestRecord | None
+    ) -> bool:
+        """Превратить кнопку шага FAQ в обычный выбор шага (дальше отвечает LLM)."""
+        payload = item.faq_step or {}
+        try:
+            step_id = int(payload.get("step_id") or 0)
+        except (TypeError, ValueError):
+            step_id = 0
+        method = getattr(self._agent, "faq_step", None)
+        try:
+            if not callable(method):
+                raise AgentClientError("Агент не поддерживает выбор шага")
+            step = await method(step_id)
+            if isinstance(step, dict):
+                step = SelectedStep.model_validate(step)
+            if not isinstance(step, SelectedStep):
+                raise AgentClientError("Некорректные метаданные шага")
+        except Exception as exc:  # noqa: BLE001 — недоступный шаг не должен ронять consumer
+            log.warning("FAQ: не удалось открыть шаг %s: %s", step_id, exc)
+            send_sec, send_error = await self._send_text(
+                item.chat_id,
+                "Этот шаг больше недоступен. Задайте вопрос текстом.",
+            )
+            if record is not None:
+                record.agent_sec = 0.0
+                record.stages.append(
+                    make_stage("rag_agent", "Шаг недоступен", 0.0, status="error", error=str(exc))
+                )
+                record.stages.append(
+                    make_stage("database", "Поиск по документации не выполнялся", 0.0,
+                               status="skipped")
+                )
+                record.stages.append(
+                    make_stage("llm", "LLM не вызывалась", 0.0, status="skipped")
+                )
+                record.stages.append(self._send_stage(send_sec, send_error))
+                await self._finalize(
+                    record, status="not_found", agent_status="faq_step", error=str(exc)
+                )
+            return False
+        item.selected_step = step.model_dump()
+        item.text = _faq_step_note(step)
+        if record is not None:
+            record.message = item.text
+        return True
 
     async def _handle_faq_page(
         self, item: IncomingMessage, record: RequestRecord | None
@@ -836,17 +960,10 @@ class MessageWorker:
                 if isinstance(title, str) and title.strip()
             ]
         clarification_id = uuid.uuid4().hex[:8]
+        option_payload = [option.model_dump(exclude_none=True) for option in options]
         keyboard: dict[str, Any] | None = None
         if options:
-            keyboard = {
-                "inline_keyboard": [
-                    [{
-                        "text": option.title[:60],
-                        "callback_data": f"clr:{clarification_id}:{index}",
-                    }]
-                    for index, option in enumerate(options)
-                ]
-            }
+            keyboard = clarification_keyboard(clarification_id, option_payload, page=0)
         created = False
         create = getattr(self._store, "create_clarification", None)
         if options and create is not None:
@@ -858,7 +975,7 @@ class MessageWorker:
                     None,
                     item.text,
                     result.message,
-                    [option.model_dump(exclude_none=True) for option in options],
+                    option_payload,
                 )
                 created = True
             except Exception:  # noqa: BLE001
@@ -993,4 +1110,11 @@ class MessageWorker:
         return errors
 
 
-__all__ = ["BlockSender", "IncomingMessage", "MessageWorker", "ERROR_REPLY", "Message"]
+__all__ = [
+    "BlockSender",
+    "IncomingMessage",
+    "MessageWorker",
+    "ERROR_REPLY",
+    "Message",
+    "clarification_keyboard",
+]

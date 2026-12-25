@@ -19,7 +19,7 @@ from backend.app.database.admin_store import AdminStore
 from backend.app.database.dialog import DialogStore
 from backend.app.services.requests import RequestRecord, make_stage, utcnow
 from backend.app.services.telegram import TelegramClient, TelegramError
-from backend.app.services.worker import IncomingMessage, MessageWorker
+from backend.app.services.worker import IncomingMessage, MessageWorker, clarification_keyboard
 
 log = logging.getLogger(__name__)
 
@@ -29,7 +29,9 @@ import re
 
 CALLBACK_RE = re.compile(r"^clr:([0-9a-f]{8}):(\d{1,3})$")
 CALLBACK_PATTERN = re.compile(r"^clr:([0-9a-f]{8}):(\d{1,3})$")
+CLARIFICATION_PAGE_RE = re.compile(r"^clrpg:([0-9a-f]{8}):(\d{1,3})$")
 FAQ_CALLBACK_RE = re.compile(r"^faq:(\d{1,9})$")
+FAQ_STEP_CALLBACK_RE = re.compile(r"^faqstep:(\d{1,9})$")
 FAQ_PAGE_CALLBACK_RE = re.compile(r"^faqpg:(\d{1,9}):(\d{1,3})(?::(\d{1,9}))?$")
 STALE_CLARIFICATION_REPLY = "Уточнение уже неактуально."
 UNKNOWN_OPTION_REPLY = "Неизвестный вариант. Напишите вопрос заново."
@@ -275,7 +277,8 @@ class TelegramPoller:
         data = callback_query.get("data")
         faq_match = FAQ_CALLBACK_RE.match(data) if isinstance(data, str) else None
         faq_page_match = FAQ_PAGE_CALLBACK_RE.match(data) if isinstance(data, str) else None
-        if faq_match is not None or faq_page_match is not None:
+        faq_step_match = FAQ_STEP_CALLBACK_RE.match(data) if isinstance(data, str) else None
+        if faq_match is not None or faq_page_match is not None or faq_step_match is not None:
             await self._handle_faq_callback(
                 update_id=update_id,
                 chat_id=chat_id,
@@ -287,6 +290,18 @@ class TelegramPoller:
                 user_id=user_id,
                 faq_match=faq_match,
                 faq_page_match=faq_page_match,
+                faq_step_match=faq_step_match,
+                answer=answer,
+            )
+            return
+        page_match = CLARIFICATION_PAGE_RE.match(data) if isinstance(data, str) else None
+        if page_match is not None:
+            await self._handle_clarification_page(
+                chat_id=chat_id,
+                callback_message_id=(
+                    callback_message_id if isinstance(callback_message_id, int) else None
+                ),
+                match=page_match,
                 answer=answer,
             )
             return
@@ -432,6 +447,53 @@ class TelegramPoller:
         else:
             await self._handle_overflow(update_id, record, received_at)
 
+    async def _handle_clarification_page(
+        self,
+        *,
+        chat_id: int,
+        callback_message_id: int | None,
+        match: re.Match[str],
+        answer,
+    ) -> None:
+        """Перелистнуть страницу кнопок уточнения: без LLM, без очереди и без consume."""
+        clarification_id = match.group(1)
+        page = int(match.group(2))
+        getter = getattr(self._store, "get_clarification", None)
+        row = None
+        if getter is not None:
+            try:
+                row = await asyncio.to_thread(getter, clarification_id, chat_id)
+            except Exception:  # noqa: BLE001
+                log.exception("Не удалось прочитать уточнение %s", clarification_id)
+        if row is None:
+            log.info(
+                "Callback: уточнение %s не найдено, уже обработано или устарело", clarification_id
+            )
+            await answer(STALE_CLARIFICATION_REPLY)
+            return
+        options = row.get("topic_options") if isinstance(row.get("topic_options"), list) else []
+        keyboard = clarification_keyboard(clarification_id, options, page)
+        message_id = row.get("message_id")
+        if not isinstance(message_id, int):
+            message_id = callback_message_id
+
+        async def edit_keyboard() -> None:
+            if message_id is None:
+                return
+            try:
+                await self._telegram.edit_message_reply_markup(
+                    chat_id, message_id, keyboard
+                )
+            except (TelegramError, AttributeError) as exc:
+                log.warning(
+                    "Callback: не удалось перелистнуть клавиатуру %s: %s", message_id, exc
+                )
+
+        if message_id is not None:
+            await asyncio.gather(edit_keyboard(), answer())
+        else:
+            await answer()
+
     async def _handle_faq_callback(
         self,
         *,
@@ -443,12 +505,38 @@ class TelegramPoller:
         user_id: int | None,
         faq_match: re.Match[str] | None,
         faq_page_match: re.Match[str] | None,
-        answer: Any,
+        faq_step_match: re.Match[str] | None = None,
+        answer: Any = None,
     ) -> None:
-        """Нажатие кнопки готового ответа FAQ или стрелки перелистывания страницы."""
+        """Нажатие кнопки готового ответа FAQ, шага или стрелки перелистывания."""
         received_at = utcnow()
         start_mono = time.monotonic()
-        if faq_page_match is not None:
+        faq_step: dict[str, Any] | None = None
+        if faq_step_match is not None:
+            step_id = int(faq_step_match.group(1))
+
+            async def remove_step_keyboard() -> None:
+                if callback_message_id is None:
+                    return
+                try:
+                    await self._telegram.edit_message_reply_markup(
+                        chat_id, callback_message_id, None
+                    )
+                except (TelegramError, AttributeError) as exc:
+                    log.warning(
+                        "FAQ: не удалось убрать клавиатуру %s: %s", callback_message_id, exc
+                    )
+
+            if callback_message_id is not None:
+                await asyncio.gather(remove_step_keyboard(), answer())
+            else:
+                await answer()
+            faq_id = None
+            faq_page = None
+            faq_step = {"step_id": step_id}
+            callback_text = f"FAQ: выбран шаг #{step_id}"
+            stage_subtitle = f"FAQ: выбран шаг #{step_id}"
+        elif faq_page_match is not None:
             process_id = int(faq_page_match.group(1))
             page = int(faq_page_match.group(2))
             exclude_step_id = (
@@ -519,8 +607,9 @@ class TelegramPoller:
                 chat_type=chat_type,
                 faq_id=faq_id,
                 faq_page=faq_page,
+                faq_step=faq_step,
                 callback_message_id=callback_message_id,
-                from_callback=True,
+                from_callback=faq_step is None,
             )
         )
         if queued:

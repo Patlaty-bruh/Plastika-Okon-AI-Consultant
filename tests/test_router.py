@@ -38,7 +38,7 @@ from agent.router import (  # noqa: E402
     GREETING_REPLY,
     THANKS_REPLY,
 )
-from agent.schemas import AgentResult  # noqa: E402
+from agent.schemas import AgentResult, SelectedStep  # noqa: E402
 from rag1c.config import Settings  # noqa: E402
 from rag1c.embeddings import Embedder  # noqa: E402
 
@@ -186,12 +186,14 @@ class FakeFAQStore:
         row["is_active"] = active
         return dict(row)
 
-    def search_faq(self, query_vec, limit: int = 5):
+    def search_faq(self, query_vec, limit: int = 5, level: str | None = None):
         q = np.asarray(query_vec, dtype=np.float32)
         q_norm = float(np.linalg.norm(q)) or 1.0
         hits = []
         for row in self.entries.values():
             if not row["is_active"]:
+                continue
+            if level is not None and row.get("level") != level:
                 continue
             vec = np.asarray(row["embedding"], dtype=np.float32)
             v_norm = float(np.linalg.norm(vec)) or 1.0
@@ -424,38 +426,34 @@ def faq_process_returns_answer_document_and_state() -> None:
             assert result.attachments[0].description == "Производство без заказа.docx"
             assert result.state.current_topic is not None
             assert result.state.current_topic.process_id == PROCESS_ID
+            # кнопки шагов ведут к LLM-ответу, а не к сохранённому FAQ шага
+            assert [btn.step_id for btn in result.faq_buttons] == [STEP_1, STEP_2], result.faq_buttons
+            assert all(btn.faq_id is None for btn in result.faq_buttons)
     _run(run())
 
 
 @test
-def faq_step_returns_ordered_images_and_skips_missing_files() -> None:
+def faq_step_entries_are_not_served_by_faq() -> None:
+    """FAQ верхнего уровня (цели); про шаги рассказывает LLM, записи шагов не отвечают."""
     async def run() -> None:
         with tempfile.TemporaryDirectory() as tmp:
             question = "Как создать документ производства без заказа?"
-            _, _, embedder, service, router, doc_file = _fixture(
+            _, _, embedder, service, router, _ = _fixture(
                 Path(tmp), vectors={question: [0.0, 0.0, 1.0]}
             )
-            service.create(
+            step_entry = service.create(
                 question, "Готовый ответ про шаг", process_id=PROCESS_ID, step_id=STEP_2
             )
             embedder.calls.clear()
             decision = await router.route(question)
-            assert decision.reason == "faq"
-            result = decision.result
-            assert result is not None
-            assert result.message == "Готовый ответ про шаг"
-            # только существующие изображения шага, в порядке order_number
-            assert len(result.images) == 2, result.images
-            assert [img.description for img in result.images] == [
-                "Рис. 1. Первый скриншот", "Рис. 2. Второй скриншот"
-            ]
-            assert [block.type for block in result.content] == ["text", "image", "image"]
-            assert [block.image_id for block in result.content[1:]] == [
-                img.image_id for img in result.images
-            ]
-            # PROCESS-файл к STEP не прикладывается без необходимости
-            assert result.attachments == []
-            assert all("img_step42" in img.path for img in result.images)
+            assert decision.reason == "agent_fallback", decision
+            assert decision.result is None and decision.agent_called is True
+            assert embedder.calls == [question]
+            assert service.open(step_entry.id).status == "not_found"
+            full = build_step_faq_answer(
+                service._store, PROCESS_ID, STEP_2  # type: ignore[arg-type]
+            )
+            assert "1. Нажать Создать." in full
     _run(run())
 
 
@@ -487,14 +485,14 @@ def second_question_after_faq_is_routed_through_faq_again() -> None:
                 vectors={q1: [1.0, 0.0, 0.0], q2: [0.0, 1.0, 0.0]},
             )
             service.create(q1, "Ответ процесса", process_id=PROCESS_ID)
-            service.create(q2, "Ответ шага", process_id=PROCESS_ID, step_id=STEP_2)
+            service.create(q2, "Ответ процесса 2", process_id=PROCESS_ID)
             embedder.calls.clear()
 
             first = await router.route(q1)
             second = await router.route(q2)
             assert first.reason == "faq" and second.reason == "faq", (first, second)
             assert first.result.message == "Ответ процесса"
-            assert second.result.message == "Ответ шага"
+            assert second.result.message == "Ответ процесса 2"
             assert embedder.calls == [q1, q2]
     _run(run())
 
@@ -709,24 +707,22 @@ def faq_buttons_paging_and_navigation_work() -> None:
         )
         service = FAQService(settings, store=store, embedder=embedder)
         process_entry = service.create("Как выполнить процесс?", "Ответ процесса", process_id=PROCESS_ID)
-        step_entries = [
-            service.create(
-                f"Как выполнить шаг {index}?", f"Ответ шага {index}",
-                process_id=PROCESS_ID, step_id=1000 + index,
-            )
-            for index in range(1, 13)
-        ]
+        stale_step = service.create(
+            "Как выполнить шаг 1?", "Старый ответ шага",
+            process_id=PROCESS_ID, step_id=1001,
+        )
 
         first = service.page(PROCESS_ID, 0)
         assert first.pages == 2 and first.page == 0, first
         assert len(first.buttons) == 11, first.buttons  # 10 шагов + стрелка вправо
-        assert all(btn.faq_id is not None for btn in first.buttons[:10]), first.buttons
+        assert [btn.step_id for btn in first.buttons[:10]] == [1000 + i for i in range(1, 11)]
+        assert all(btn.faq_id is None for btn in first.buttons[:10]), first.buttons
         assert first.buttons[-1].process_id == PROCESS_ID and first.buttons[-1].page == 1
         assert first.buttons[-1].label == "▶"
 
         second = service.page(PROCESS_ID, 1)
         assert second.pages == 2 and second.page == 1, second
-        assert [btn.faq_id for btn in second.buttons[:2]] == [step_entries[10].id, step_entries[11].id]
+        assert [btn.step_id for btn in second.buttons[:2]] == [1011, 1012]
         assert second.buttons[2].page == 0 and second.buttons[2].label == "◀"
         assert all(btn.label != "▶" for btn in second.buttons), second.buttons
 
@@ -738,19 +734,18 @@ def faq_buttons_paging_and_navigation_work() -> None:
         assert opened_process.status == "success", opened_process
         assert len(opened_process.faq_buttons) == 11, opened_process.faq_buttons
         assert opened_process.content[0].content == "Ответ процесса"
+        assert opened_process.faq_buttons[0].step_id == 1001
         assert opened_process.state.current_topic is not None
         assert opened_process.state.current_topic.process_id == PROCESS_ID
 
-        # ответ шага: полный текст + кнопки остальных шагов (текущий исключён) + пометка
-        opened_step = service.open(step_entries[0].id)
-        assert opened_step.faq_note == "Вы выбрали шаг 1. Действие 1", opened_step.faq_note
-        step_buttons = opened_step.faq_buttons
-        assert len(step_buttons) == 11, step_buttons
-        assert step_buttons[-1].label == "▶" and step_buttons[-1].page == 1
-        assert step_buttons[-1].exclude_step_id == 1001
-        assert not any(btn.faq_id == step_entries[0].id for btn in step_buttons)
-        assert [btn.faq_id for btn in step_buttons[:2]] == [step_entries[1].id, step_entries[2].id]
-        assert opened_step.content[0].content == "Ответ шага 1"
+        # шаг не открывается как готовый FAQ — про шаги рассказывает LLM
+        opened_step = service.open(stale_step.id)
+        assert opened_step.status == "not_found", opened_step
+
+        # страница с исключением текущего шага (для ответа по шагу)
+        excluded = service.page(PROCESS_ID, 0, 1001)
+        assert excluded.buttons[0].step_id == 1002
+        assert excluded.buttons[-1].label == "▶" and excluded.buttons[-1].exclude_step_id == 1001
 
         # открытие отключённой/несуществующей записи — not_found
         service.update(process_entry.id, is_active=False)
@@ -782,8 +777,8 @@ def api_opens_faq_by_button_and_returns_page_buttons() -> None:
             assert body["routing"]["reason"] == "faq", body["routing"]
             assert body["routing"]["agent_called"] is False
             assert body["routing"]["faq_id"] == process_entry.id
-            assert [btn["faq_id"] for btn in body["faq_buttons"][:2]] == [2, 3], body["faq_buttons"]
-            assert all(btn["faq_id"] is not None for btn in body["faq_buttons"])
+            assert [btn["step_id"] for btn in body["faq_buttons"][:2]] == [STEP_1, STEP_2], body["faq_buttons"]
+            assert all(btn["step_id"] is not None for btn in body["faq_buttons"])
             assert not agent.calls, agent.calls
 
             page = client.post("/faq/page", json={"process_id": PROCESS_ID, "page": 0})
@@ -791,11 +786,40 @@ def api_opens_faq_by_button_and_returns_page_buttons() -> None:
             page_body = page.json()
             assert page_body["pages"] == 1 and page_body["process_id"] == PROCESS_ID, page_body
             assert len(page_body["buttons"]) == 2, page_body
-            assert page_body["buttons"][0]["faq_id"] == 2, page_body
+            assert page_body["buttons"][0]["step_id"] == STEP_1, page_body
 
             missing = client.post("/process", json={"message": "", "faq_id": 9999})
             assert missing.status_code == 200, missing.text
             assert missing.json()["status"] == "not_found", missing.json()
+
+
+@test
+def api_faq_step_resolves_button_to_selected_step() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        settings, store, embedder, service, router, doc_file = _fixture(Path(tmp))
+        calls: list[int] = []
+
+        def resolver(step_id: int) -> SelectedStep:
+            calls.append(step_id)
+            if step_id != STEP_2:
+                raise KeyError(step_id)
+            return SelectedStep(
+                process_id=PROCESS_ID, order_number=2, title="Шаг 2. Создать документ"
+            )
+
+        agent = _FakeDocAgent()
+        app = build_app(
+            agent=agent, settings=settings, router=router, step_resolver=resolver
+        )
+        with TestClient(app) as client:
+            ok = client.post("/faq/step", json={"step_id": STEP_2})
+            assert ok.status_code == 200, ok.text
+            body = ok.json()
+            assert body["process_id"] == PROCESS_ID and body["order_number"] == 2, body
+            assert body["title"] == "Шаг 2. Создать документ"
+            missing = client.post("/faq/step", json={"step_id": 999})
+            assert missing.status_code == 404, missing.text
+        assert calls == [STEP_2, 999], calls
 
 
 def main() -> int:

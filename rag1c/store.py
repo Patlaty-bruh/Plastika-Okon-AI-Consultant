@@ -610,7 +610,9 @@ class KnowledgeStore:
         ).fetchone()
         return self._faq_dict(row, self._FAQ_KEYS) if row else None
 
-    def search_faq(self, query_vec: np.ndarray, limit: int = 5) -> list[dict]:
+    def search_faq(
+        self, query_vec: np.ndarray, limit: int = 5, level: str | None = None
+    ) -> list[dict]:
         vec = np.asarray(query_vec, dtype=np.float32)
         rows = self._conn.execute(
             """
@@ -618,10 +620,11 @@ class KnowledgeStore:
                    1 - (embedding <=> %s) AS similarity
             FROM faq_entries
             WHERE is_active AND embedding IS NOT NULL
+              AND (%s::text IS NULL OR level = %s::text)
             ORDER BY embedding <=> %s
             LIMIT %s
             """,
-            (vec, vec, limit),
+            (vec, level, level, vec, limit),
         ).fetchall()
         keys = [
             "id", "question", "answer", "level", "process_id", "step_id", "is_active",

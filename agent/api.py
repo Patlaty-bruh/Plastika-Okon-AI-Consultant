@@ -13,6 +13,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import StreamingResponse
@@ -38,6 +39,7 @@ from agent.schemas import (
 )
 from rag1c.config import Settings
 from rag1c.retrieval import RetrievalError
+from rag1c.store import KnowledgeStore
 
 log = logging.getLogger("agent.api")
 
@@ -66,6 +68,12 @@ class FaqPageRequest(BaseModel):
     process_id: int
     page: int = 0
     exclude_step_id: int | None = None
+
+
+class FaqStepRequest(BaseModel):
+    """Запрос метаданных шага, выбранного кнопкой готового ответа FAQ."""
+
+    step_id: int
 
 
 def setup_logging(level: str) -> None:
@@ -102,6 +110,7 @@ def build_app(
     agent: DocAgent | None = None,
     settings: Settings | None = None,
     router: MessageRouter | None = None,
+    step_resolver: Any | None = None,
 ) -> FastAPI:
     """Собрать FastAPI-приложение агента (`agent`/`router` можно подменить в тестах)."""
 
@@ -119,6 +128,7 @@ def build_app(
             app.state.agent = agent
         app.state.settings = app_settings
         app.state.router = app_router
+        app.state.step_resolver = step_resolver
         log.info("Агент готов принимать запросы")
         try:
             yield
@@ -364,6 +374,36 @@ def build_app(
             media_type="application/x-ndjson",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    def _resolve_faq_step(step_id: int) -> SelectedStep:
+        with KnowledgeStore(app.state.settings) as store:
+            rows = store.get_steps_by_ids([int(step_id)])
+        if not rows:
+            raise KeyError(step_id)
+        step = rows[0]
+        title = str(step.get("title") or "").strip()
+        order_number = step.get("order_number")
+        if not title:
+            title = (
+                f"Шаг {order_number}" if order_number is not None else f"Шаг #{step_id}"
+            )
+        return SelectedStep(
+            process_id=int(step["process_id"]),
+            order_number=int(order_number) if order_number is not None else None,
+            title=title,
+        )
+
+    @app.post("/faq/step", response_model=SelectedStep)
+    async def faq_step(
+        request: FaqStepRequest, x_api_key: str | None = Header(default=None)
+    ) -> SelectedStep:
+        """Вернуть метаданные шага для кнопки FAQ: далее шаг обрабатывает LLM-агент."""
+        _check_api_key(x_api_key)
+        resolver = getattr(app.state, "step_resolver", None) or _resolve_faq_step
+        try:
+            return await asyncio.to_thread(resolver, int(request.step_id))
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail="Шаг не найден") from exc
 
     @app.post("/faq/page", response_model=FaqPage)
     async def faq_page(

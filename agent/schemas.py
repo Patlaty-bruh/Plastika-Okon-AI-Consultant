@@ -187,6 +187,7 @@ class FaqButton(BaseModel):
 
     label: str
     faq_id: int | None = None
+    step_id: int | None = None
     process_id: int | None = None
     page: int | None = None
     exclude_step_id: int | None = None

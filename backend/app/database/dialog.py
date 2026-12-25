@@ -242,6 +242,17 @@ class DialogStore:
         items.sort(key=lambda item: item["created_at"] or "", reverse=True)
         return items
 
+    def get_clarification(self, clarification_id: str, chat_id: int) -> dict[str, Any] | None:
+        """Прочитать активное уточнение (без изменения статуса) для перелистывания кнопок."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT " + _CLARIFICATION_COLUMNS + " FROM telegram_clarifications "
+                "WHERE id = %s AND chat_id = %s AND status = 'active' "
+                "  AND created_at > now() - make_interval(secs => %s)",
+                (clarification_id, chat_id, self._settings.clarification_ttl_seconds),
+            ).fetchone()
+        return _clarification_row(row) if row else None
+
     def consume_clarification(self, clarification_id: str, chat_id: int) -> dict[str, Any] | None:
         """Атомарно забрать активное уточнение; None — не найдено, чужое, устарело или уже использовано."""
         with self._connect() as conn:

@@ -273,26 +273,14 @@ class FAQService:
 
     def _step_button_rows(
         self, store: KnowledgeStore, process_id: int
-    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
-        """Пары (шаг из дерева, активная FAQ-запись шага) в порядке шагов процесса."""
+    ) -> list[dict[str, Any]]:
+        """Все шаги процесса в порядке следования — кнопки перехода к шагу (ответит LLM)."""
         tree = store.get_process_tree(process_id)
-        steps = _sorted_steps(tree.get("steps") or [])
-        rows = store.list_faq(active_only=True)
-        by_step: dict[int, dict[str, Any]] = {}
-        for row in rows:
-            if row.get("level") != "step" or row.get("step_id") is None:
-                continue
-            if int(row.get("process_id") or 0) == int(process_id):
-                by_step[int(row["step_id"])] = row
-        items: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        for step in steps:
-            step_id = step.get("id")
-            if step_id is None:
-                continue
-            entry = by_step.get(int(step_id))
-            if entry is not None:
-                items.append((step, entry))
-        return items
+        return [
+            step
+            for step in _sorted_steps(tree.get("steps") or [])
+            if step.get("id") is not None
+        ]
 
     def _process_page_buttons(
         self,
@@ -304,8 +292,8 @@ class FAQService:
         items = self._step_button_rows(store, process_id)
         if exclude_step_id is not None:
             items = [
-                (step, entry)
-                for step, entry in items
+                step
+                for step in items
                 if int(step.get("id") or 0) != int(exclude_step_id)
             ]
         total = len(items)
@@ -313,8 +301,8 @@ class FAQService:
         page = max(0, min(int(page), pages - 1))
         start = page * FAQ_PAGE_SIZE
         buttons = [
-            FaqButton(label=_button_text(_step_label(step)), faq_id=int(entry["id"]))
-            for step, entry in items[start:start + FAQ_PAGE_SIZE]
+            FaqButton(label=_button_text(_step_label(step)), step_id=int(step["id"]))
+            for step in items[start:start + FAQ_PAGE_SIZE]
         ]
         if page > 0:
             buttons.append(
@@ -367,6 +355,9 @@ class FAQService:
         if not row or not row.get("is_active"):
             return self._unavailable_result()
         entry = FAQEntry.model_validate(row)
+        if entry.level != "process":
+            # Шаги обслуживает LLM, а не сохранённый ответ FAQ.
+            return self._unavailable_result()
         return self._build_result(store, entry)
 
     @staticmethod
@@ -389,12 +380,12 @@ class FAQService:
         search_started = time.monotonic()
         if self._store is not None:
             hits = self._store.search_faq(
-                vector, limit=max(1, self._settings.faq_search_limit)
+                vector, limit=max(1, self._settings.faq_search_limit), level="process"
             )
         else:
             with KnowledgeStore(self._settings) as store:
                 hits = store.search_faq(
-                    vector, limit=max(1, self._settings.faq_search_limit)
+                    vector, limit=max(1, self._settings.faq_search_limit), level="process"
                 )
         timings["search_sec"] = round(time.monotonic() - search_started, 4)
 
@@ -486,47 +477,22 @@ class FAQService:
         buttons: list[FaqButton] = []
         blocks: list[Any] = [TextBlock(content=entry.answer)]
 
-        note: str | None = None
-        if entry.level == "process":
-            try:
-                buttons = self._process_page_buttons(store, entry.process_id, 0).buttons
-            except Exception:  # noqa: BLE001 — кнопки не должны ломать готовый ответ
-                log.exception("FAQ: не удалось собрать кнопки шагов процесса %s", entry.process_id)
-            source_path = str(process.get("source_file_path") or "").strip()
-            source_name = str(process.get("source_file_name") or "").strip()
-            if source_path:
-                abs_path = _resolve_doc_path(self._settings, source_path)
-                if abs_path.is_file():
-                    attachments.append(
-                        Attachment(
-                            type="file",
-                            path=str(abs_path),
-                            description=source_name or abs_path.name,
-                        )
+        try:
+            buttons = self._process_page_buttons(store, entry.process_id, 0).buttons
+        except Exception:  # noqa: BLE001 — кнопки не должны ломать готовый ответ
+            log.exception("FAQ: не удалось собрать кнопки шагов процесса %s", entry.process_id)
+        source_path = str(process.get("source_file_path") or "").strip()
+        source_name = str(process.get("source_file_name") or "").strip()
+        if source_path:
+            abs_path = _resolve_doc_path(self._settings, source_path)
+            if abs_path.is_file():
+                attachments.append(
+                    Attachment(
+                        type="file",
+                        path=str(abs_path),
+                        description=source_name or abs_path.name,
                     )
-        elif entry.step_id is not None:
-            try:
-                buttons = self._process_page_buttons(
-                    store, entry.process_id, 0, exclude_step_id=entry.step_id
-                ).buttons
-            except Exception:  # noqa: BLE001 — кнопки не должны ломать готовый ответ
-                log.exception("FAQ: не удалось собрать кнопки шагов процесса %s", entry.process_id)
-            note_step = _find_step(store, entry.process_id, entry.step_id)
-            note = _selected_step_note(note_step)
-            for row in store.get_images_by_step_ids([entry.step_id]):
-                abs_path = _resolve_image_path(str(row.get("image_path") or ""))
-                if not abs_path.is_file():
-                    continue
-                image_id = int(row["id"])
-                description = (
-                    str(row.get("caption") or "").strip()
-                    or str(row.get("description") or "").strip()
-                    or f"Шаг {entry.step_id}"
                 )
-                images.append(
-                    ImageAsset(image_id=image_id, path=str(abs_path), description=description)
-                )
-                blocks.append(ImageBlock(image_id=image_id))
 
         state = AgentState(
             current_topic=CurrentTopic(title=process_title, process_id=entry.process_id)
@@ -536,7 +502,6 @@ class FAQService:
             message=entry.answer,
             content=blocks,
             faq_buttons=buttons,
-            faq_note=note,
             images=images,
             attachments=attachments,
             state=state,
@@ -672,7 +637,7 @@ class FAQService:
     def seed_processes(
         self, process_ids: list[int], *, update_existing: bool = True
     ) -> dict[str, int]:
-        """Создать/обновить FAQ процесса и всех его шагов (идемпотентно)."""
+        """Создать/обновить FAQ верхнего уровня (цели/процесса) идемпотентно."""
         ids: list[int] = []
         for process_id in process_ids:
             value = int(process_id)
@@ -698,12 +663,6 @@ class FAQService:
             if not tree:
                 raise ValueError(f"Процесс {pid} не найден")
             trees[pid] = tree
-
-        title_counts: Counter[str] = Counter()
-        for tree in trees.values():
-            for step in tree.get("steps") or []:
-                key = _step_title_without_prefix(str(step.get("title") or "")).lower()
-                title_counts[key] += 1
 
         existing_rows = store.list_faq(active_only=False)
         by_key: dict[tuple[str, int, int | None], dict[str, Any]] = {}
@@ -750,20 +709,4 @@ class FAQService:
                 pid,
                 None,
             )
-            for step in _sorted_steps(tree.get("steps") or []):
-                raw_step_id = step.get("id")
-                if raw_step_id is None:
-                    continue
-                step_id = int(raw_step_id)
-                title = str(step.get("title") or "").strip()
-                duplicate = title_counts[_step_title_without_prefix(title).lower()] > 1
-                upsert(
-                    build_step_question(
-                        title, process_title=process_title, duplicate=duplicate
-                    ),
-                    build_step_faq_answer(store, pid, step_id),
-                    "step",
-                    pid,
-                    step_id,
-                )
         return stats

@@ -290,7 +290,7 @@ def _faq_sync_step_labels(answer: str, steps: list[dict]) -> str:
 
 
 def cmd_faq_seed(args: argparse.Namespace, settings: Settings) -> int:
-    """Создать/обновить готовые ответы по шагам выбранных процессов (или всех процессов)."""
+    """Создать/обновить FAQ верхнего уровня (целей/процессов), без записей по шагам."""
     service = FAQService(settings)
     with KnowledgeStore(settings) as store:
         if args.process_id:
@@ -329,42 +329,7 @@ def cmd_faq_seed(args: argparse.Namespace, settings: Settings) -> int:
 
             tree = store.get_process_tree(process_id)
             steps = tree.get("steps", []) if tree else []
-            for step in steps:
-                step_id = int(step["id"])
-                order_number = int(step.get("order_number") or 0)
-                step_title = str(step.get("title") or "").strip()
-                if not step_title:
-                    continue
-                if args.limit_buttons and args.limit_buttons <= 10 and order_number > args.limit_buttons:
-                    continue
-                step_question = (
-                    args.step_question.format(
-                        order=order_number, title=step_title, process=title
-                    )
-                    if args.step_question
-                    else build_step_question(step_title, process_title=title)
-                )
-                step_answer = build_step_faq_answer(store, process_id, step_id)
-                step_answer = _faq_sync_step_labels(step_answer, steps)
-                existing_step = next(
-                    (entry for entry in service.list(active_only=False)
-                     if entry.level == "step" and entry.step_id == step_id),
-                    None,
-                )
-                if existing_step is None:
-                    service.create(
-                        step_question, step_answer, process_id=process_id, step_id=step_id
-                    )
-                    created += 1
-                elif existing_step.question != step_question:
-                    service.update(
-                        existing_step.id, question=step_question, answer=step_answer
-                    )
-                    updated += 1
-                elif existing_step.answer != step_answer:
-                    service.update(existing_step.id, answer=step_answer)
-                    updated += 1
-            print(f"  процесс {process_id}: {title} — шагов {len(steps)}")
+            print(f"  цель/процесс {process_id}: {title} — кнопок шагов {len(steps)}")
     print(f"FAQ-записи синхронизированы: создано {created}, обновлено {updated}")
     return 0
 
@@ -444,7 +409,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "faq-seed",
-        help="Создать/обновить готовые ответы FAQ по процессам и всем их шагам",
+        help="Создать/обновить FAQ верхнего уровня (целей/процессов); шаги отвечает LLM",
     )
     p.add_argument(
         "--process-id", type=int, action="append", default=None,
@@ -453,14 +418,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--process-question", default=None,
         help="Шаблон вопроса уровня процесса (поддерживает {title}); по умолчанию — естественный вопрос",
-    )
-    p.add_argument(
-        "--step-question", default=None,
-        help="Шаблон вопроса шага (поддерживает {order}, {title}, {process}); по умолчанию — естественный вопрос",
-    )
-    p.add_argument(
-        "--limit-buttons", type=int, default=0,
-        help="0 — все шаги процесса; N — включить только первые N шагов",
     )
     p.set_defaults(func=cmd_faq_seed)
     return parser

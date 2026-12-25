@@ -148,6 +148,25 @@ class AgentClient:
         except httpx.HTTPError as exc:
             raise AgentClientError(f"Агент недоступен: {type(exc).__name__}") from exc
 
+    async def faq_step(self, step_id: int) -> SelectedStep:
+        """Получить метаданные шага для кнопки FAQ (ответ по шагу строит LLM)."""
+        try:
+            response = await self._client.post(
+                "/faq/step",
+                json={"step_id": int(step_id)},
+                headers=self._headers,
+            )
+        except httpx.HTTPError as exc:
+            raise AgentClientError(f"Агент недоступен: {type(exc).__name__}") from exc
+        if response.status_code != 200:
+            raise AgentClientError(
+                f"Агент вернул HTTP {response.status_code}: {response.text[:300]}"
+            )
+        try:
+            return SelectedStep.model_validate(response.json())
+        except ValidationError as exc:
+            raise AgentClientError(f"Некорректный ответ агента: {exc}") from exc
+
     async def faq_page(
         self,
         process_id: int,
