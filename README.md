@@ -25,7 +25,7 @@ backend/app/config.py   настройки backend'а (Telegram, AGENT_URL, БД
 backend/app/database/    история и state диалогов в PostgreSQL (telegram_*)
 backend/app/services/    клиенты Telegram и агента, long polling, проверка вложений, очередь сообщений
 backend/app/api/         HTTP-эндпоинты (health)
-backend/app/cli.py       Telegram CLI (get-me, delete-webhook, webhook-info, send-test)
+backend/app/cli.py       Telegram CLI (get-me, set-webhook, delete-webhook, webhook-info, send-test)
 backend/Dockerfile      образ сервиса backend
 migrations/             SQL-миграции БД и индексы (HNSW, FTS)
 docker-compose.yml      три сервиса: database, agent, backend
@@ -265,7 +265,7 @@ process_message            input: message, history, state → output: AgentResul
 |---|---|---|
 | `database` | PostgreSQL 17 + pgvector; таблицы базы знаний и служебные `telegram_*` | `127.0.0.1:${POSTGRES_PORT:-5435}:5432` (только loopback — для локального запуска backend'а/CLI) |
 | `agent` | RAG-агент как HTTP-сервис (`agent/api.py`): `POST /process`, `GET /health` | `127.0.0.1:${AGENT_PORT:-8001}:8000` (только loopback — для локального запуска backend'а) |
-| `backend` | Telegram-шлюз (FastAPI): Long Polling → очередь → агент по HTTP → ответы и вложения | не публикуется (webhook не используется) |
+| `backend` | Telegram-шлюз (FastAPI): Long Polling или Webhook → очередь → агент по HTTP → ответы и вложения | не публикуется (наружу через ngrok) |
 
 Сети: `internal` (`internal: true`) — `database`, `agent`, `backend` общаются по именам сервисов;
 `outbound` — `agent` и `backend` (DeepSeek API и Telegram Bot API), а также `database` — только чтобы
@@ -350,6 +350,41 @@ docker compose run --rm backend python -m backend.app.cli delete-webhook
 ```bat
 docker compose exec backend python -c "import json,urllib.request; req=urllib.request.Request('http://agent:8000/process', data=json.dumps({'message':'Как оформить производство без заказа?','history':[],'state':None}).encode(), headers={'Content-Type':'application/json'}); print(json.load(urllib.request.urlopen(req, timeout=120))['status'])"
 ```
+
+### Telegram: Webhook через ngrok
+
+Telegram доставляет сообщения на `POST /webhook` (FastAPI, `backend/app/api/routes.py`) только
+если у бота установлен webhook. Домен/HTTPS даёт контейнер `ngrok` (сервис в `docker-compose.yml`),
+его публичный HTTPS-адрес виден в логах: `docker compose logs ngrok | grep "started tunnel"`.
+
+1. В `.env` должны быть `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET` и
+   `TELEGRAM_POLLING_ENABLED=false` (Long Polling и webhook несовместимы: при старте backend
+   поллер снимает webhook через `deleteWebhook`). Перезапуск: `docker compose up -d backend`.
+2. Зарегистрировать webhook (URL — публичный HTTPS-адрес ngrok + `/webhook`):
+
+```bat
+docker compose exec backend python -m backend.app.cli set-webhook https://<адрес>.ngrok-free.dev/webhook
+```
+
+Команда отправляет в Telegram `setWebhook` с `url`, `secret_token` (из `TELEGRAM_WEBHOOK_SECRET`)
+и `drop_pending_updates=false`, токен и секрет не печатает. При ошибке Telegram печатается
+`description` без секретов; если переменные не заданы — явная ошибка конфигурации.
+
+3. Проверить регистрацию и отсутствие ошибок доставки:
+
+```bat
+docker compose exec backend python -m backend.app.cli webhook-info
+```
+
+В ответе должны быть нужный `url`, `pending_update_count` и отсутствовать
+`last_error_message`. Входящие запросы Telegram проверяют заголовок
+`X-Telegram-Bot-Api-Secret-Token` (без него/с неверным — `403`); в лог пишется только
+`update_id`, без текста сообщения и секретов. Принятое обновление передаётся в
+`TelegramPoller.handle_update` и дальше в ту же очередь `MessageWorker` → RAG-агент,
+что и при Long Polling (доступ, dedup по `update_id`, ответы и вложения работают одинаково).
+
+После перезапуска ngrok адрес меняется — повторите `set-webhook` с новым адресом
+(`setWebhook` перезапишет URL; `drop_pending_updates=false` сохранит ожидающие обновления).
 
 ### Запуск backend'а локально (без Docker)
 

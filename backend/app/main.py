@@ -47,6 +47,11 @@ def create_app(
     async def lifespan(app: FastAPI):
         app_settings = settings or BackendSettings()
         setup_logging(app_settings.log_level)
+        if not app_settings.webhook_secret:
+            log.warning(
+                "TELEGRAM_WEBHOOK_SECRET не задан: POST /webhook будет возвращать 503 "
+                "и не принимать обновления"
+            )
         db = store
         if db is None:
             await asyncio.to_thread(wait_for_database, app_settings)
@@ -68,11 +73,12 @@ def create_app(
         ag = agent or AgentClient(app_settings)
         worker = MessageWorker(app_settings, agent=ag, telegram=tg, store=db, admin_store=admin_db)
         worker.start()
-        poller: TelegramPoller | None = None
+        # Poller нужен и при webhook-режиме: его handle_update() принимает обновления
+        # из POST /webhook и кладёт их в ту же очередь. Фоновый getUpdates не запускаем.
+        poller = TelegramPoller(
+            app_settings, telegram=tg, store=db, worker=worker, admin_store=admin_db
+        )
         if app_settings.telegram_polling_enabled:
-            poller = TelegramPoller(
-                app_settings, telegram=tg, store=db, worker=worker, admin_store=admin_db
-            )
             poller.start()
         admin_service = AdminService(app_settings, admin_store=admin_db, worker=worker, agent_client=ag)
 
@@ -83,9 +89,11 @@ def create_app(
         app.state.poller = poller
         app.state.admin_service = admin_service
         log.info(
-            "Backend запущен: long polling=%s, очередь maxsize=%d, разрешённые chat_id: %s, "
-            "административный API: %s",
-            app_settings.telegram_polling_enabled, app_settings.queue_maxsize,
+            "Backend запущен: long polling=%s, приём webhook=%s, очередь maxsize=%d, "
+            "разрешённые chat_id: %s, административный API: %s",
+            app_settings.telegram_polling_enabled,
+            "включён" if app_settings.webhook_secret else "выключен (нет TELEGRAM_WEBHOOK_SECRET)",
+            app_settings.queue_maxsize,
             sorted(app_settings.allowed_chat_ids) or "—",
             "включён" if app_settings.admin_key else "ВЫКЛЮЧЕН (нет ADMIN_API_KEY)",
         )

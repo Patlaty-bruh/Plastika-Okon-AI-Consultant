@@ -728,6 +728,45 @@ def agent_client_validates_response() -> None:
 
 
 @test
+def telegram_set_webhook_sends_secret_and_false_drop_pending() -> None:
+    """setWebhook: url, secret_token и drop_pending_updates=false в теле, без утечки в ошибках."""
+
+    async def run() -> None:
+        settings = BackendSettings(
+            telegram_bot_token="123:token", telegram_api_base="https://api.telegram.org"
+        )
+        from urllib.parse import parse_qs
+
+        from backend.app.services.telegram import TelegramClient
+
+        seen: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append({
+                "path": request.url.path,
+                **{k: v[0] for k, v in parse_qs(request.content.decode()).items()},
+            })
+            return httpx.Response(200, json={"ok": True, "result": True})
+
+        client = TelegramClient(settings, transport=httpx.MockTransport(handler))
+        try:
+            result = await client.set_webhook(
+                "https://example.ngrok-free.dev/webhook", "secret-token", drop_pending_updates=False
+            )
+        finally:
+            await client.aclose()
+        assert result is True
+        assert seen == [{
+            "path": "/bot123:token/setWebhook",
+            "url": "https://example.ngrok-free.dev/webhook",
+            "secret_token": "secret-token",
+            "drop_pending_updates": "false",
+        }], seen
+
+    asyncio.run(run())
+
+
+@test
 def telegram_get_updates_passes_offset_and_timeout() -> None:
     """getUpdates: параметры запроса (offset, timeout, allowed_updates) и разбор списка обновлений."""
 
@@ -768,6 +807,143 @@ def health_returns_ok() -> None:
         with TestClient(app) as client:
             response = client.get("/health")
         assert response.status_code == 200 and response.json() == {"status": "ok"}
+
+
+@test
+def webhook_accepts_valid_secret_and_json() -> None:
+    """POST /webhook: верный секрет и корректный JSON → 200 {"ok": true}, агент не вызывается."""
+    with tempfile.TemporaryDirectory() as tmp:
+        settings = _settings(
+            Path(tmp),
+            telegram_webhook_secret="test-webhook-secret",
+            telegram_polling_enabled=False,
+        )
+        agent, telegram = FakeAgent(), FakeTelegram()
+        app = _run_polling(settings, telegram, FakeStore(), agent)
+        update = {
+            "update_id": 12345,
+            "message": {
+                "message_id": 1,
+                "date": 0,
+                "chat": {"id": 1, "type": "private"},
+                "from": {"id": 1, "is_bot": False, "first_name": "Test"},
+                "text": "test update",
+            },
+        }
+        with TestClient(app) as client:
+            response = client.post(
+                "/webhook",
+                headers={"X-Telegram-Bot-Api-Secret-Token": "test-webhook-secret"},
+                json=update,
+            )
+        assert response.status_code == 200, response.text
+        assert response.json() == {"ok": True}, response.text
+        assert agent.calls == [], agent.calls
+        assert telegram.sent == [], telegram.sent
+
+
+@test
+def webhook_delivers_allowed_message_to_worker_and_agent() -> None:
+    """POST /webhook с разрешённым chat_id ставит обновление в очередь и получает ответ агента."""
+    with tempfile.TemporaryDirectory() as tmp:
+        settings = _settings(
+            Path(tmp),
+            telegram_webhook_secret="test-webhook-secret",
+            telegram_polling_enabled=False,
+        )
+        agent, telegram = FakeAgent(), FakeTelegram()
+        app = _run_polling(settings, telegram, FakeStore(), agent)
+        update = _update(777, "привет из webhook")
+        with TestClient(app) as client:
+            response = client.post(
+                "/webhook",
+                headers={"X-Telegram-Bot-Api-Secret-Token": "test-webhook-secret"},
+                json=update,
+            )
+            assert response.status_code == 200, response.text
+            _wait_until(lambda: len(telegram.sent) >= 1)
+            # повторная доставка того же update_id не обрабатывается дважды
+            duplicate = client.post(
+                "/webhook",
+                headers={"X-Telegram-Bot-Api-Secret-Token": "test-webhook-secret"},
+                json=update,
+            )
+            assert duplicate.status_code == 200, duplicate.text
+            time.sleep(0.05)
+        assert len(agent.calls) == 1, agent.calls
+        assert agent.calls[0][0] == "привет из webhook", agent.calls
+        assert telegram.sent == [("message", CHAT_ID, "Ответ на: привет из webhook")], telegram.sent
+
+
+@test
+def webhook_rejects_wrong_secret() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        settings = _settings(
+            Path(tmp),
+            telegram_webhook_secret="test-webhook-secret",
+            telegram_polling_enabled=False,
+        )
+        app = _run_polling(settings, FakeTelegram(), FakeStore(), FakeAgent())
+        with TestClient(app) as client:
+            response = client.post(
+                "/webhook",
+                headers={"X-Telegram-Bot-Api-Secret-Token": "wrong-secret"},
+                json={"update_id": 1},
+            )
+        assert response.status_code == 403, response.text
+
+
+@test
+def webhook_rejects_missing_secret_header() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        settings = _settings(
+            Path(tmp),
+            telegram_webhook_secret="test-webhook-secret",
+            telegram_polling_enabled=False,
+        )
+        app = _run_polling(settings, FakeTelegram(), FakeStore(), FakeAgent())
+        with TestClient(app) as client:
+            response = client.post("/webhook", json={"update_id": 1})
+        assert response.status_code == 403, response.text
+
+
+@test
+def webhook_rejects_invalid_json() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        settings = _settings(
+            Path(tmp),
+            telegram_webhook_secret="test-webhook-secret",
+            telegram_polling_enabled=False,
+        )
+        app = _run_polling(settings, FakeTelegram(), FakeStore(), FakeAgent())
+        with TestClient(app) as client:
+            response = client.post(
+                "/webhook",
+                headers={
+                    "X-Telegram-Bot-Api-Secret-Token": "test-webhook-secret",
+                    "Content-Type": "application/json",
+                },
+                content=b"{not valid json",
+            )
+        assert response.status_code == 400, response.text
+
+
+@test
+def webhook_fails_closed_without_configured_secret() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        settings = _settings(
+            Path(tmp),
+            telegram_webhook_secret="",
+            telegram_polling_enabled=False,
+        )
+        app = _run_polling(settings, FakeTelegram(), FakeStore(), FakeAgent())
+        with TestClient(app) as client:
+            response = client.post(
+                "/webhook",
+                headers={"X-Telegram-Bot-Api-Secret-Token": "anything"},
+                json={"update_id": 1},
+            )
+        assert response.status_code == 503, response.text
 
 
 @test

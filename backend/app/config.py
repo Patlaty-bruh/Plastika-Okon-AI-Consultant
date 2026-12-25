@@ -22,6 +22,8 @@ class BackendSettings(BaseSettings):
 
     # --- Telegram ---
     telegram_bot_token: SecretStr | None = None
+    # Секретный токен заголовка X-Telegram-Bot-Api-Secret-Token для POST /webhook
+    telegram_webhook_secret: SecretStr | None = None
     # chat_id разрешённых пользователей: один или несколько через запятую/пробел
     allowed_chat_id: str = ""
     telegram_api_base: str = "https://api.telegram.org"
@@ -109,6 +111,13 @@ class BackendSettings(BaseSettings):
         if self.telegram_bot_token is None or not self.telegram_bot_token.get_secret_value():
             raise RuntimeError("Не задан TELEGRAM_BOT_TOKEN в .env")
         return self.telegram_bot_token.get_secret_value()
+
+    @property
+    def webhook_secret(self) -> str | None:
+        if self.telegram_webhook_secret is None:
+            return None
+        value = self.telegram_webhook_secret.get_secret_value().strip()
+        return value or None
 
     @property
     def allowed_chat_ids(self) -> set[int]:

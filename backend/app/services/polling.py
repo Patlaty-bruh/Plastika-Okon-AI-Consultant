@@ -56,6 +56,7 @@ class TelegramPoller:
         self._admin_store = admin_store
         self.offset: int | None = None
         self._task: asyncio.Task | None = None
+        self._update_lock = asyncio.Lock()
 
     def start(self) -> None:
         if self._task is None:
@@ -140,6 +141,11 @@ class TelegramPoller:
             except Exception:  # noqa: BLE001 — сбой таблицы не должен мешать ответу
                 log.exception("Не удалось обновить пользователя %s", user_id)
         return user_name, username
+
+    async def handle_update(self, update: dict[str, Any]) -> None:
+        """Принять одно обновление Telegram (webhook или Long Polling) и поставить в очередь."""
+        async with self._update_lock:
+            await self._handle_update(update)
 
     async def _handle_update(self, update: dict[str, Any]) -> None:
         update_id = update.get("update_id")

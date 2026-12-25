@@ -124,6 +124,20 @@ class TelegramClient:
         return result if isinstance(result, list) else []
 
     # --- служебные методы (CLI) ---
+    async def set_webhook(
+        self, url: str, secret_token: str, *, drop_pending_updates: bool = False
+    ) -> bool:
+        """Зарегистрировать webhook с секретным заголовком; токен бота и секрет не логируются."""
+        result = await self._call(
+            "setWebhook",
+            data={
+                "url": url,
+                "secret_token": secret_token,
+                "drop_pending_updates": "true" if drop_pending_updates else "false",
+            },
+        )
+        return bool(result)
+
     async def get_me(self) -> dict[str, Any]:
         return await self._call("getMe") or {}
 
