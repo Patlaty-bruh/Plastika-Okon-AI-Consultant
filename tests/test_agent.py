@@ -64,6 +64,37 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+@test
+def stream_parser_handles_utf16_surrogates_across_chunks() -> None:
+    # Эмодзи в JSON приходит парой UTF-16 surrogate escape, в том числе разорванной между чанками.
+    bs = chr(92)
+    raw = '{"status":"success","content":[{"type":"text","content":"Привет ' + bs + 'ud83d' + bs + 'ude00"}]}'
+    parser = StreamingResponseParser()
+    events = []
+    half = raw.index(bs + "ud83d") + 7
+    for chunk in (raw[:half], raw[half:]):
+        events.extend(parser.feed(chunk))
+    parser.finalize()
+    result_text = "".join(e.get("text", "") for e in events if e["type"] == "text_delta")
+    assert chr(0xFFFD) not in result_text, result_text
+    assert "Привет" in result_text, result_text
+    assert chr(0x1F600) in result_text, result_text
+
+
+@test
+def safe_path_rejects_traversal_outside_root() -> None:
+    import tempfile
+    from agent.paths import safe_path
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "root"
+        root.mkdir()
+        (root / "ok.docx").write_bytes(b"x")
+        (Path(tmp) / "secret.docx").write_bytes(b"x")
+        assert safe_path(root, "../secret.docx", suffixes={".docx"}) is None
+        assert safe_path(root, "/etc/passwd", must_exist=False) is None
+        assert safe_path(root, "ok.docx", suffixes={".docx"}) is not None
+
+
 # ---------- заглушки ----------
 
 
@@ -231,6 +262,12 @@ FAKE_STEP_ITEMS = {
 
 
 def _agent(tmp: Path, llm: FakeLLM, retrieval: FakeRetrieval | None = None) -> DocAgent:
+    import agent.executor as _executor
+    import agent.faq as _faq
+    import agent.validation as _validation
+    _executor.PROJECT_ROOT = tmp
+    _validation.PROJECT_ROOT = tmp
+    _faq.PROJECT_ROOT = tmp
     return DocAgent(
         settings=Settings(),
         agent_settings=AgentSettings(_env_file=None, deepseek_api="test", opik_enabled=False, llm_max_retries=0),

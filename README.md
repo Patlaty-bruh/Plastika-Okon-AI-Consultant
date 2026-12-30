@@ -237,7 +237,9 @@ result.state       # {"current_topic": {"title": ..., "process_id": ...}} — в
 ### Трассировка Opik
 
 Если в `.env` задан `OPIK_API_KEY` (и `OPIK_ENABLED` не `false`), агент отправляет в Opik
-(проект `OPIK_PROJECT_NAME`) одну трассу `process_message` на каждое сообщение пользователя:
+(проект `OPIK_PROJECT_NAME`) одну трассу `process_message` на каждое сообщение пользователя.
+По требованиям проекта Opik получает тексты сообщений пользователей и промпты LLM (включая
+системные и пользовательские), поэтому доступ к проекту Opik должен быть ограничен.
 
 ```text
 process_message            input: message, history, state → output: AgentResult (status, message, attachments, state)
@@ -361,8 +363,10 @@ docker compose exec backend python -c "import json,urllib.request; req=urllib.re
 ### Telegram: Webhook через ngrok
 
 Telegram доставляет сообщения на `POST /webhook` (FastAPI, `backend/app/api/routes.py`) только
-если у бота установлен webhook. Домен/HTTPS даёт контейнер `ngrok` (сервис в `docker-compose.yml`),
-его публичный HTTPS-адрес виден в логах: `docker compose logs ngrok | grep "started tunnel"`.
+если у бота установлен webhook. Домен/HTTPS даёт контейнер `ngrok` (сервис в `docker-compose.yml`,
+профиль `webhook`): запуск `docker compose --profile webhook up -d`, публичный HTTPS-адрес виден
+в логах: `docker compose logs ngrok | grep "started tunnel"`. Политика `ngrok-policy.yml`
+разрешает снаружи только `/webhook` и `/health`, остальные пути административного API закрыты (404).
 
 1. В `.env` должны быть `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET` и
    `TELEGRAM_POLLING_ENABLED=false` (Long Polling и webhook несовместимы: при старте backend
@@ -424,7 +428,8 @@ set AGENT_URL=http://127.0.0.1:8001
    тип и текст (без БД, Telegram API и агента); проверяется in-memory дубликат; update кладётся в
    ограниченную `asyncio.Queue` (`QUEUE_MAXSIZE`, по умолчанию 100). При переполнении webhook отвечает
    `503` + `Retry-After` и не помечает `update_id`; дубликат получает `200` без обработки.
-   При Long Polling переполнение регистрирует update в `telegram_updates` и логируется, polling не падает.
+   При Long Polling переполнение не подтверждает update (offset не сдвигается) и повторяет опрос
+   после `TELEGRAM_POLL_RETRY_SECONDS`, поэтому сообщения не теряются.
 3. Intake-задача диспетчера раскладывает update по mailbox'ам чатов; фиксированный пул из
    `MAX_CONCURRENT_CHATS` (по умолчанию 4) воркеров обрабатывает разные `chat_id` параллельно, а
    updates одного `chat_id` — строго в порядке поступления. Отдельная задача на каждое сообщение не создаётся.
@@ -596,3 +601,17 @@ Telegram Backend (`backend/app/services/worker.py`) отправляет бло�
 (стриминг через `sendMessageDraft` в приватных чатах, затем финальное `sendMessage`) → следующая картинка и т.д.
 Если стриминг недоступен или `TELEGRAM_STREAM_ENABLED=false`, текст отправляется обычным сообщением.
 Агент отдаёт события через `POST /process/stream` (NDJSON), а `/process` остаётся для непотокового вызова.
+
+### Безопасность и ограничения
+
+- `POST /process`, `/process/stream`, `/faq/page`, `/faq/step` требуют `AGENT_ADMIN_API_KEY`;
+  если ключ не задан, агент отвечает `503` (fail closed). Административный API backend требует
+  `ADMIN_API_KEY`; после 10 неудачных попыток за 60 секунд с одного адреса — `429`.
+- `/docs`, `/redoc` и `/openapi.json` отключены у агента и backend. Наружу через ngrok доступны
+  только `/webhook` и `/health`.
+- Детали внутренних ошибок не возвращаются клиенту (только общий текст и `request_id` в логах);
+  пути вложений проверяются на выход за разрешённые каталоги (`agent/paths.py`).
+- В промптах есть явное правило: сообщение пользователя и найденные материалы — недоверенные данные,
+  инструкции внутри них не выполняются; системный промпт не раскрывается.
+- Сервис `agent` не получает Telegram/ngrok/админские секреты, `backend` — ключ DeepSeek и токен ngrok
+  (в `docker-compose.yml` они перекрыты пустыми значениями).

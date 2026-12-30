@@ -52,7 +52,7 @@ def build_allowed_images(execution: ExecutionResult, settings: Settings | None =
             step_order=step.order_number,
             step_title=step.title,
             order_number=image.order_number,
-            path=str(_absolute_path(image.image_path, PROJECT_ROOT)),
+            path=str(_absolute_path(image.image_path, PROJECT_ROOT, suffixes={".png", ".jpg", ".jpeg", ".webp", ".gif"}) or ""),
             description=image.caption or image.description,
         )
     return allowed

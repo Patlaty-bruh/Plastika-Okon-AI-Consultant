@@ -86,6 +86,10 @@ def wait_for_database(settings: BackendSettings, *, timeout: float | None = None
     raise RuntimeError(f"БД недоступна за {timeout or settings.db_wait_seconds:.0f} с: {last_error}")
 
 
+class ClarificationIndexError(IndexError):
+    """Выбран несуществующий или некорректный вариант уточнения."""
+
+
 class DialogStore:
     """История сообщений, state, обработанные update_id и ожидающие уточнения по chat_id."""
 
@@ -252,17 +256,41 @@ class DialogStore:
             ).fetchone()
         return _clarification_row(row) if row else None
 
-    def consume_clarification(self, clarification_id: str, chat_id: int) -> dict[str, Any] | None:
-        """Атомарно забрать активное уточнение; None — не найдено, чужое, устарело или уже использовано."""
+    def consume_clarification(
+        self, clarification_id: str, chat_id: int, index: int | None = None
+    ) -> dict[str, Any] | None:
+        """Атомарно забрать активное уточнение, проверив выбранный вариант.
+
+        None — не найдено, чужое, устарело или уже использовано;
+        ClarificationIndexError — вариант некорректен (уточнение остаётся active).
+        """
         with self._pool.connection() as conn:
-            row = conn.execute(
-                "UPDATE telegram_clarifications SET status = 'consumed', closed_at = now() "
-                "WHERE id = %s AND chat_id = %s AND status = 'active' "
-                "  AND created_at > now() - make_interval(secs => %s) "
-                f"RETURNING {_CLARIFICATION_COLUMNS}",
-                (clarification_id, chat_id, self._settings.clarification_ttl_seconds),
-            ).fetchone()
-        return _clarification_row(row) if row else None
+            with conn.transaction():
+                row = conn.execute(
+                    "SELECT " + _CLARIFICATION_COLUMNS + " FROM telegram_clarifications "
+                    "WHERE id = %s AND chat_id = %s AND status = 'active' "
+                    "  AND created_at > now() - make_interval(secs => %s) FOR UPDATE",
+                    (clarification_id, chat_id, self._settings.clarification_ttl_seconds),
+                ).fetchone()
+                if row is None:
+                    return None
+                data = _clarification_row(row)
+                options = data.get("topic_options") or []
+                if index is not None:
+                    if index < 0 or index >= len(options):
+                        raise ClarificationIndexError(index)
+                    option = options[index]
+                    if not isinstance(option, dict) or not str(option.get("title") or "").strip():
+                        raise ClarificationIndexError(index)
+                    if option.get("process_id") is None and option.get("step_process_id") is None:
+                        # текстовый вариант-продолжение допустим, если title уже проверен
+                        pass
+                updated = conn.execute(
+                    "UPDATE telegram_clarifications SET status = 'consumed', closed_at = now() "
+                    "WHERE id = %s AND chat_id = %s RETURNING " + _CLARIFICATION_COLUMNS,
+                    (clarification_id, chat_id),
+                ).fetchone()
+        return _clarification_row(updated) if updated else None
 
 
 def _clarification_row(row: tuple[Any, ...]) -> dict[str, Any]:

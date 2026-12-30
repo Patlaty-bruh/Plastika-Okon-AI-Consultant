@@ -126,7 +126,13 @@ def create_app(
             if pool is not None:
                 await asyncio.to_thread(pool.close)
 
-    app = FastAPI(title="Telegram backend для RAG-агента по документации 1С", lifespan=lifespan)
+    app = FastAPI(
+        title="Telegram backend для RAG-агента по документации 1С",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     app.include_router(build_router())
     app.include_router(build_admin_router())
     return app

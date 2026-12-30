@@ -48,7 +48,11 @@ class FakeDocAgent:
 
 
 def _client(agent: FakeDocAgent) -> TestClient:
-    return TestClient(build_app(agent=agent, settings=Settings()))
+    settings = Settings(_env_file=None, admin_api_key="test-agent-key")
+    return TestClient(
+        build_app(agent=agent, settings=settings),
+        headers={"X-API-Key": "test-agent-key"},
+    )
 
 
 class FakePageAgent(FakeDocAgent):
@@ -133,7 +137,46 @@ def process_maps_value_error_to_422() -> None:
     with _client(fake) as client:
         response = client.post("/process", json={"message": "вопрос"})
     assert response.status_code == 422, response.text
-    assert "пустым" in response.json()["detail"]
+    assert response.json()["detail"] == "Некорректный запрос"
+
+
+@test
+def process_rejects_missing_or_wrong_api_key() -> None:
+    fake = FakeDocAgent()
+    settings = Settings(_env_file=None, admin_api_key="test-agent-key")
+    with TestClient(build_app(agent=fake, settings=settings)) as client:
+        missing = client.post("/process", json={"message": "вопрос"})
+        wrong = client.post(
+            "/process", json={"message": "вопрос"},
+            headers={"X-API-Key": "wrong-key"},
+        )
+    assert missing.status_code == 401, missing.text
+    assert wrong.status_code == 401, wrong.text
+    assert not fake.calls
+
+
+@test
+def api_fails_closed_when_agent_key_is_not_configured() -> None:
+    fake = FakeDocAgent()
+    settings = Settings(_env_file=None, admin_api_key=None)
+    with TestClient(build_app(agent=fake, settings=settings)) as client:
+        response = client.post("/process", json={"message": "вопрос"})
+    assert response.status_code == 503, response.text
+    assert not fake.calls
+
+
+@test
+def process_rejects_oversized_message_and_history() -> None:
+    fake = FakeDocAgent()
+    with _client(fake) as client:
+        long_message = client.post("/process", json={"message": "а" * 2001})
+        long_history = client.post(
+            "/process",
+            json={"message": "вопрос", "history": [{"role": "user", "content": "а" * 4001}]},
+        )
+    assert long_message.status_code == 422, long_message.text
+    assert long_history.status_code == 422, long_history.text
+    assert not fake.calls
 
 
 @test
@@ -142,7 +185,7 @@ def process_maps_llm_error_to_502() -> None:
     with _client(fake) as client:
         response = client.post("/process", json={"message": "вопрос"})
     assert response.status_code == 502, response.text
-    assert "Ошибка агента" in response.json()["detail"]
+    assert response.json()["detail"] == "Ошибка обработки запроса"
 
 
 # ---------- запуск ----------

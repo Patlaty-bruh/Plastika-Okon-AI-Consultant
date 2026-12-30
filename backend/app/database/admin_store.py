@@ -84,17 +84,28 @@ class AdminStore:
     # ---------- пользователи ----------
 
     def sync_env_users(self, ids: Iterable[int]) -> int:
-        """Добавить разрешённые из .env ID в таблицу (существующие статусы не трогаем)."""
+        """Синхронизировать доступ с ALLOWED_CHAT_ID.
+
+        Добавляет новые ID, удаляет пользователей source='env', которых больше нет в .env;
+        пользователей из админки (source='admin') и их блокировки не трогает.
+        """
+        env_ids = sorted({int(item) for item in ids})
         added = 0
         with self._pool.connection() as conn:
-            for telegram_id in ids:
-                row = conn.execute(
-                    "INSERT INTO telegram_users (telegram_id, status, source) VALUES (%s, 'active', 'env') "
-                    "ON CONFLICT (telegram_id) DO NOTHING RETURNING telegram_id",
-                    (int(telegram_id),),
-                ).fetchone()
-                if row is not None:
-                    added += 1
+            with conn.transaction():
+                conn.execute(
+                    "DELETE FROM telegram_users "
+                    "WHERE source = 'env' AND NOT (telegram_id = ANY(%s))",
+                    (env_ids,),
+                )
+                for telegram_id in env_ids:
+                    row = conn.execute(
+                        "INSERT INTO telegram_users (telegram_id, status, source) VALUES (%s, 'active', 'env') "
+                        "ON CONFLICT (telegram_id) DO NOTHING RETURNING telegram_id",
+                        (telegram_id,),
+                    ).fetchone()
+                    if row is not None:
+                        added += 1
         return added
 
     def is_allowed(self, ids: Sequence[int]) -> bool | None:
@@ -318,6 +329,81 @@ class AdminStore:
     ) -> tuple[list[dict[str, Any]], int]:
         return self._request_query(date_from=date_from, date_to=date_to, limit=limit, offset=offset)
 
+    def request_stats(self, date_from: datetime, date_to: datetime) -> dict[str, Any]:
+        """Агрегаты периода целиком в SQL (без ограничения выборки)."""
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT count(*), count(DISTINCT user_id), avg(duration_sec), "
+                " count(*) FILTER (WHERE status = 'not_found'), "
+                " count(*) FILTER (WHERE status = 'success'), "
+                " count(*) FILTER (WHERE status = 'error') "
+                "FROM request_log WHERE received_at >= %s AND received_at < %s",
+                (date_from, date_to),
+            ).fetchone()
+        total = int(row[0] or 0)
+        not_found = int(row[3] or 0)
+        return {
+            "total": total,
+            "unique_users": int(row[1] or 0),
+            "avg_duration": round(float(row[2]), 2) if row[2] is not None else 0.0,
+            "not_found": not_found,
+            "not_found_percent": round(not_found / total * 100, 1) if total else 0.0,
+            "success": int(row[4] or 0),
+            "errors": int(row[5] or 0),
+        }
+
+    def activity_buckets(
+        self, date_from: datetime, date_to: datetime, *, tz_name: str, bucket_format: str
+    ) -> dict[str, int]:
+        """Количество запросов по локальным часам/дням месяца (агрегация в SQL)."""
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT to_char(received_at AT TIME ZONE %s, %s) AS bucket, count(*) "
+                "FROM request_log WHERE received_at >= %s AND received_at < %s "
+                "GROUP BY bucket",
+                (tz_name, bucket_format, date_from, date_to),
+            ).fetchall()
+        return {str(bucket): int(count) for bucket, count in rows}
+
+    def token_totals(self, date_from: datetime, date_to: datetime) -> dict[str, int]:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(sum(tokens_in), 0), COALESCE(sum(tokens_out), 0), "
+                " count(*) FILTER (WHERE COALESCE(tokens_in, 0) + COALESCE(tokens_out, 0) > 0) "
+                "FROM request_log WHERE received_at >= %s AND received_at < %s",
+                (date_from, date_to),
+            ).fetchone()
+        return {
+            "input_tokens": int(row[0] or 0),
+            "output_tokens": int(row[1] or 0),
+            "with_tokens": int(row[2] or 0),
+        }
+
+    def top_users(
+        self, date_from: datetime, date_to: datetime, *, limit: int = 4
+    ) -> list[dict[str, Any]]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT r.user_id, "
+                " COALESCE(NULLIF(u.name, ''), max(NULLIF(r.user_name, '')), 'ID ' || r.user_id) AS name, "
+                " COALESCE(NULLIF(u.username, ''), max(r.username), '') AS username, "
+                " count(*) AS requests "
+                "FROM request_log r LEFT JOIN telegram_users u ON u.telegram_id = r.user_id "
+                "WHERE r.received_at >= %s AND r.received_at < %s AND r.user_id IS NOT NULL "
+                "GROUP BY r.user_id, u.name, u.username "
+                "ORDER BY count(*) DESC, r.user_id LIMIT %s",
+                (date_from, date_to, limit),
+            ).fetchall()
+        return [
+            {
+                "id": str(row[0]),
+                "name": row[1] or f"ID {row[0]}",
+                "username": row[2] or "",
+                "requests": int(row[3] or 0),
+            }
+            for row in rows
+        ]
+
     def get_request(self, request_id: str) -> dict[str, Any] | None:
         with self._pool.connection() as conn:
             cur = conn.execute(
@@ -347,57 +433,64 @@ class AdminStore:
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
-        """Ошибки из журнала запросов: этапы со статусом error и запросы со статусом error."""
-        where = ["(status = 'error' OR stages @> '[{\"status\": \"error\"}]'::jsonb)"]
+        """Ошибки из журнала запросов с пагинацией в SQL (этапы error и запросы error)."""
+        date_sql = ""
         params: list[Any] = []
         if date_from is not None:
-            where.append("received_at >= %s")
+            date_sql += " AND r.received_at >= %s"
             params.append(date_from)
         if date_to is not None:
-            where.append("received_at < %s")
+            date_sql += " AND r.received_at < %s"
             params.append(date_to)
+        cte = (
+            "WITH stage_errors AS ("
+            " SELECT r.request_id, COALESCE(s->>'key', 'unknown') AS component, "
+            "  COALESCE(s->>'title', '') AS title, "
+            "  COALESCE(s->>'error', 'Ошибка этапа') AS message, "
+            "  COALESCE(s->>'finished_at', to_char(COALESCE(r.finished_at, r.received_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"+00:00')) AS created_at, "
+            "  COALESCE(s->>'subtitle', '') AS stage_title, r.received_at "
+            " FROM request_log r, LATERAL jsonb_array_elements("
+            "   CASE WHEN jsonb_typeof(r.stages) = 'array' THEN r.stages ELSE '[]'::jsonb END"
+            " ) s "
+            " WHERE s->>'status' = 'error'" + date_sql +
+            "), backend_errors AS ("
+            " SELECT r.request_id, 'backend' AS component, 'Backend' AS title, "
+            "  COALESCE(r.error, 'Ошибка обработки запроса') AS message, "
+            "  to_char(COALESCE(r.finished_at, r.received_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"+00:00') AS created_at, "
+            "  '' AS stage_title, r.received_at "
+            " FROM request_log r "
+            " WHERE r.status = 'error' AND NOT EXISTS ("
+            "   SELECT 1 FROM jsonb_array_elements("
+            "     CASE WHEN jsonb_typeof(r.stages) = 'array' THEN r.stages ELSE '[]'::jsonb END"
+            "   ) s WHERE s->>'status' = 'error'"
+            " )" + date_sql +
+            "), all_errors AS (SELECT * FROM stage_errors UNION ALL SELECT * FROM backend_errors) "
+        )
+        filter_sql = " WHERE (%s = '' OR component = %s) "
+        all_params = [*params, *params, component, component]
         with self._pool.connection() as conn:
+            total = int(conn.execute(
+                cte + "SELECT count(*) FROM all_errors" + filter_sql, all_params
+            ).fetchone()[0])
             cur = conn.execute(
-                "SELECT * FROM request_log WHERE " + " AND ".join(where) +
-                " ORDER BY received_at DESC LIMIT 5000",
-                params,
+                cte + "SELECT request_id, component, title, message, created_at, stage_title "
+                "FROM all_errors" + filter_sql +
+                " ORDER BY received_at DESC, request_id DESC LIMIT %s OFFSET %s",
+                [*all_params, page_size, (page - 1) * page_size],
             )
-            rows = _rows_to_dicts(cur)
-        errors: list[dict[str, Any]] = []
-        for row in rows:
-            stages = row.get("stages") or []
-            stage_errors = []
-            for stage in stages:
-                if isinstance(stage, dict) and stage.get("status") == "error":
-                    stage_errors.append(stage)
-            if stage_errors:
-                for stage in stage_errors:
-                    errors.append(
-                        {
-                            "request_id": row["request_id"],
-                            "component": stage.get("key") or "unknown",
-                            "title": stage.get("title") or "",
-                            "message": stage.get("error") or "Ошибка этапа",
-                            "created_at": stage.get("finished_at") or _iso(row.get("received_at")),
-                            "stage_title": stage.get("subtitle") or "",
-                        }
-                    )
-            elif row.get("status") == "error":
-                errors.append(
-                    {
-                        "request_id": row["request_id"],
-                        "component": "backend",
-                        "title": "Backend",
-                        "message": row.get("error") or "Ошибка обработки запроса",
-                        "created_at": _iso(row.get("finished_at") or row.get("received_at")),
-                        "stage_title": "",
-                    }
-                )
-        if component:
-            errors = [item for item in errors if item["component"] == component]
-        total = len(errors)
-        start = (page - 1) * page_size
-        return errors[start:start + page_size], total
+            rows = cur.fetchall()
+        items = [
+            {
+                "request_id": row[0],
+                "component": row[1],
+                "title": row[2],
+                "message": row[3],
+                "created_at": row[4],
+                "stage_title": row[5],
+            }
+            for row in rows
+        ]
+        return items, total
 
     def queue_avg_wait(self, limit: int = 100) -> float | None:
         with self._pool.connection() as conn:

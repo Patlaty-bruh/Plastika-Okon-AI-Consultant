@@ -84,8 +84,10 @@ class BackendSettings(BaseSettings):
     # Тарифы DeepSeek для оценки стоимости LLM (USD за 1 млн токенов)
     llm_price_input_per_m: float = 0.27
     llm_price_output_per_m: float = 1.10
-    # Ключ к внутреннему API RAG-агента (AGENT_ADMIN_API_KEY), если он включён
-    agent_api_key: SecretStr | None = None
+    # Ключ к внутреннему API RAG-агента (тот же AGENT_ADMIN_API_KEY, что у агента)
+    agent_api_key: SecretStr | None = Field(
+        None, validation_alias=AliasChoices("AGENT_ADMIN_API_KEY")
+    )
     # Opik: статус сервиса и ссылка на трассировку
     opik_api_key: SecretStr | None = None
     opik_project_name: str = "consultant-rag"

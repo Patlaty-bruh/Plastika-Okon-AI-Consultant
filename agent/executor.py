@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from agent import tracing
+from agent.paths import safe_path
 from agent.schemas import Attachment, SearchPlan
 from rag1c.config import PROJECT_ROOT, Settings
 from rag1c.retrieval import (
@@ -377,27 +378,37 @@ def build_attachments(
     settings = settings or Settings()
     attachments: list[Attachment] = []
     for image in select_step_images(execution, max_image_steps):
+        resolved = _absolute_path(
+            image.image_path, PROJECT_ROOT,
+            suffixes={".png", ".jpg", ".jpeg", ".webp", ".gif"},
+        )
+        if resolved is None:
+            continue
         attachments.append(
             Attachment(
                 type="image",
-                path=str(_absolute_path(image.image_path, PROJECT_ROOT)),
+                path=str(resolved),
                 description=image.caption or image.description,
             )
         )
     for source in execution.source_files[: max(0, max_source_files)]:
+        resolved = _absolute_path(
+            source.source_file_path, Path(settings.docs_dir), suffixes={".docx", ".pdf"}
+        )
+        if resolved is None:
+            continue
         attachments.append(
             Attachment(
                 type="file",
-                path=str(_absolute_path(source.source_file_path, Path(settings.docs_dir))),
+                path=str(resolved),
                 description=source.source_file_name,
             )
         )
     return attachments
 
 
-def _absolute_path(path_value: str, base: Path) -> Path:
-    path = Path(path_value)
-    return path if path.is_absolute() else (base / path).resolve()
+def _absolute_path(path_value: str, base: Path, *, suffixes: set[str] | None = None) -> Path | None:
+    return safe_path(base, path_value, suffixes=suffixes, must_exist=False)
 
 
 def compose_not_found_message() -> str:

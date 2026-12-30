@@ -1,0 +1,9 @@
+# Публичный туннель отдаёт только приём Telegram webhook и healthcheck.
+# Административный API, документация и остальные маршруты наружу закрыты.
+on_http_request:
+  - expressions:
+      - "!req.url.path.startsWith('/webhook') && !req.url.path.startsWith('/health')"
+    actions:
+      - type: deny
+        config:
+          status_code: 404

@@ -133,14 +133,8 @@ class AdminService:
 
     async def dashboard_summary(self, period: str) -> dict[str, Any]:
         start, end, prev_start = period_range(period, tz_for(self._settings))
-        current_rows, _ = await asyncio.to_thread(
-            self._store.list_all_requests, date_from=start, date_to=end
-        )
-        previous_rows, _ = await asyncio.to_thread(
-            self._store.list_all_requests, date_from=prev_start, date_to=start
-        )
-        current = _aggregate(current_rows)
-        previous = _aggregate(previous_rows)
+        current = await asyncio.to_thread(self._store.request_stats, start, end)
+        previous = await asyncio.to_thread(self._store.request_stats, prev_start, start)
         return {
             "period": period,
             "total_requests": current["total"],
@@ -161,39 +155,36 @@ class AdminService:
     async def dashboard_activity(self, period: str) -> dict[str, Any]:
         tz = tz_for(self._settings)
         start, end, _ = period_range(period, tz)
-        rows, _ = await asyncio.to_thread(
-            self._store.list_all_requests, date_from=start, date_to=end
-        )
-        points: list[dict[str, Any]] = []
+        tz_name = self._settings.admin_timezone
         if period == "today":
-            buckets = [0] * 24
-            for row in rows:
-                moment = _parse_dt(row.get("received_at"))
-                if moment is not None:
-                    buckets[moment.astimezone(tz).hour] += 1
-            points = [{"label": f"{hour:02d}:00", "value": value} for hour, value in enumerate(buckets)]
-        elif period == "7d":
-            buckets = [0] * 7
-            for row in rows:
-                moment = _parse_dt(row.get("received_at"))
-                if moment is not None:
-                    buckets[(moment.astimezone(tz).date() - start.date()).days] += 1
+            counts = await asyncio.to_thread(
+                self._store.activity_buckets, start, end, tz_name=tz_name, bucket_format="HH24"
+            )
             points = [
-                {"label": WEEKDAYS[(start.date() + timedelta(days=index)).weekday()], "value": value}
-                for index, value in enumerate(buckets)
+                {"label": f"{hour:02d}:00", "value": int(counts.get(f"{hour:02d}", 0))}
+                for hour in range(24)
+            ]
+        elif period == "7d":
+            counts = await asyncio.to_thread(
+                self._store.activity_buckets, start, end, tz_name=tz_name, bucket_format="YYYY-MM-DD"
+            )
+            points = [
+                {
+                    "label": WEEKDAYS[(start.date() + timedelta(days=index)).weekday()],
+                    "value": int(counts.get((start.date() + timedelta(days=index)).isoformat(), 0)),
+                }
+                for index in range(7)
             ]
         else:
-            buckets = [0] * 30
-            for row in rows:
-                moment = _parse_dt(row.get("received_at"))
-                if moment is not None:
-                    buckets[(moment.astimezone(tz).date() - start.date()).days] += 1
+            counts = await asyncio.to_thread(
+                self._store.activity_buckets, start, end, tz_name=tz_name, bucket_format="YYYY-MM-DD"
+            )
             points = [
                 {
                     "label": (start.date() + timedelta(days=index)).strftime("%d.%m"),
-                    "value": value,
+                    "value": int(counts.get((start.date() + timedelta(days=index)).isoformat(), 0)),
                 }
-                for index, value in enumerate(buckets)
+                for index in range(30)
             ]
         return {"period": period, "total": sum(point["value"] for point in points), "points": points}
 
@@ -201,16 +192,16 @@ class AdminService:
         tz = tz_for(self._settings)
         now = datetime.now(tz)
         start = now - timedelta(days=30)
-        rows, _ = await asyncio.to_thread(
-            self._store.list_all_requests, date_from=start, date_to=now + timedelta(seconds=1)
+        totals = await asyncio.to_thread(
+            self._store.token_totals, start, now + timedelta(seconds=1)
         )
-        tokens_in = sum(int(row.get("tokens_in") or 0) for row in rows)
-        tokens_out = sum(int(row.get("tokens_out") or 0) for row in rows)
+        tokens_in = totals["input_tokens"]
+        tokens_out = totals["output_tokens"]
         cost = (
             tokens_in / 1_000_000 * self._settings.llm_price_input_per_m
             + tokens_out / 1_000_000 * self._settings.llm_price_output_per_m
         )
-        with_tokens = sum(1 for row in rows if (row.get("tokens_in") or 0) + (row.get("tokens_out") or 0) > 0)
+        with_tokens = totals["with_tokens"]
         return {
             "period_label": "За последние 30 дней",
             "total_cost_usd": round(cost, 4),
@@ -222,27 +213,9 @@ class AdminService:
     async def dashboard_monitoring(self) -> dict[str, Any]:
         tz = tz_for(self._settings)
         start, end, _ = period_range("today", tz)
-        rows, _ = await asyncio.to_thread(
-            self._store.list_all_requests, date_from=start - timedelta(days=30), date_to=end
+        top_users = await asyncio.to_thread(
+            self._store.top_users, start - timedelta(days=30), end, limit=4
         )
-        # самые активные пользователи за последние 30 дней
-        counts: dict[int, int] = {}
-        names: dict[int, tuple[str, str]] = {}
-        for row in rows:
-            user_id = row.get("user_id")
-            if user_id is None:
-                continue
-            counts[int(user_id)] = counts.get(int(user_id), 0) + 1
-            names[int(user_id)] = (row.get("user_name") or "", row.get("username") or "")
-        top_users = [
-            {
-                "id": str(user_id),
-                "name": names[user_id][0] or f"ID {user_id}",
-                "username": names[user_id][1],
-                "requests": count,
-            }
-            for user_id, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:4]
-        ]
 
         queue: dict[str, Any] = {"size": 0, "active_tasks": 0, "avg_wait_sec": 0.0}
         if self._worker is not None:

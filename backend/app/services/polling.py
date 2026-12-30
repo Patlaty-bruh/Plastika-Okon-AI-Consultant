@@ -94,20 +94,27 @@ class TelegramPoller:
                 continue
             if not isinstance(updates, list):
                 continue
+            retry_later = False
             for update in updates:
                 update_id = update.get("update_id") if isinstance(update, dict) else None
                 try:
                     if self._submit_update is not None:
                         result = await self._submit_update(update)
                         status = getattr(result, "status", None)
+                        if status in ("overflow", "shutting_down"):
+                            # Не подтверждаем update и не помечаем его обработанным:
+                            # Telegram повторно доставит его со следующим getUpdates.
+                            log.warning(
+                                "Long polling: update_id=%s не принят (%s), offset не сдвигается",
+                                update_id, status,
+                            )
+                            retry_later = True
+                            break
                         if status != "accepted":
                             log.info(
                                 "Long polling: update_id=%s не принят (%s)",
                                 update_id, status,
                             )
-                            if status == "overflow" and isinstance(update_id, int):
-                                # offset всё равно уйдёт вперёд, поэтому помечаем update в журнале
-                                await asyncio.to_thread(self._store.register_update, update_id)
                     else:
                         await self.process_update(update)
                 except asyncio.CancelledError:
@@ -117,6 +124,8 @@ class TelegramPoller:
                 if isinstance(update_id, int):
                     # следующий getUpdates с этим offset подтвердит полученные обновления Telegram
                     self.offset = max(self.offset or 0, update_id + 1)
+            if retry_later:
+                await asyncio.sleep(self._settings.telegram_poll_retry_seconds)
 
     async def _drop_webhook(self) -> None:
         try:
@@ -164,8 +173,12 @@ class TelegramPoller:
         await self._handle_update(update)
 
     async def process_envelope(self, envelope: Any) -> None:
-        """Обработчик UpdateDispatcher: взять исходный payload из конверта."""
-        await self._handle_update(envelope.payload)
+        """Обработчик UpdateDispatcher: взять payload и время постановки из конверта."""
+        await self._handle_update(
+            envelope.payload,
+            received_at=getattr(envelope, "received_at", None),
+            received_mono=getattr(envelope, "received_mono", None),
+        )
 
     async def handle_update(self, update: dict[str, Any]) -> None:
         """Совместимый прямой вызов без диспетчера (используется тестами/утилитами)."""
@@ -188,11 +201,20 @@ class TelegramPoller:
         )
         await self._worker.handle_message(item)
 
-    async def _handle_update(self, update: dict[str, Any]) -> None:
+    async def _handle_update(
+        self,
+        update: dict[str, Any],
+        *,
+        received_at: Any = None,
+        received_mono: float | None = None,
+    ) -> None:
         update_id = update.get("update_id")
         callback_query = update.get("callback_query")
         if isinstance(callback_query, dict):
-            await self._handle_callback(update_id, callback_query)
+            await self._handle_callback(
+                update_id, callback_query,
+                received_at=received_at, received_mono=received_mono,
+            )
             return
         message = update.get("message")
         if not isinstance(update_id, int) or not isinstance(message, dict):
@@ -204,7 +226,8 @@ class TelegramPoller:
             log.warning("Polling: обновление %s без chat.id пропущено", update_id)
             return
         chat_type = str(chat.get("type") or "private")
-        received_at = utcnow()
+        queued_at = received_at or utcnow()
+        queued_mono = received_mono if received_mono is not None else time.monotonic()
         start_mono = time.monotonic()
         sender = message.get("from") if isinstance(message.get("from"), dict) else {}
         user_id = sender.get("id") if isinstance(sender.get("id"), int) else None
@@ -234,13 +257,13 @@ class TelegramPoller:
             user_name=user_name,
             username=username,
             message=text,
-            received_at=received_at,
+            received_at=queued_at,
         )
         record.stages.append(
             make_stage("telegram_update", "Сообщение получено", time.monotonic() - start_mono,
-                       started_at=received_at, finished_at=utcnow())
+                       started_at=queued_at, finished_at=utcnow())
         )
-        record.queued_at = utcnow()
+        record.queued_at = queued_at
         await self._process_incoming(
             record,
             IncomingMessage(
@@ -249,11 +272,11 @@ class TelegramPoller:
                 text=text,
                 user_id=user_id,
                 record=record,
-                queued_mono=time.monotonic(),
+                queued_mono=queued_mono,
                 chat_type=chat_type,
             ),
             start_mono,
-            received_at,
+            queued_at,
         )
 
     async def _handle_overflow(
@@ -282,7 +305,14 @@ class TelegramPoller:
             except Exception:  # noqa: BLE001 — сбой таблицы не должен мешать ответу
                 log.exception("Не удалось обновить пользователя %s", user_id)
 
-    async def _handle_callback(self, update_id: Any, callback_query: dict[str, Any]) -> None:
+    async def _handle_callback(
+        self,
+        update_id: Any,
+        callback_query: dict[str, Any],
+        *,
+        received_at: Any = None,
+        received_mono: float | None = None,
+    ) -> None:
         """Нажатие inline-кнопки выбора темы: атомарный выбор уточнения → очередь."""
         callback_id = callback_query.get("id")
         if not isinstance(callback_id, str) or not isinstance(update_id, int):
@@ -334,6 +364,8 @@ class TelegramPoller:
                 faq_page_match=faq_page_match,
                 faq_step_match=faq_step_match,
                 answer=answer,
+                received_at=received_at,
+                received_mono=received_mono,
             )
             return
         page_match = CLARIFICATION_PAGE_RE.match(data) if isinstance(data, str) else None
@@ -359,7 +391,15 @@ class TelegramPoller:
         row = None
         if consume is not None:
             try:
-                row = await asyncio.to_thread(consume, clarification_id, chat_id)
+                try:
+                    row = await asyncio.to_thread(consume, clarification_id, chat_id, index)
+                except TypeError:
+                    # совместимость с упрощёнными тестовыми/внешними хранилищами
+                    row = await asyncio.to_thread(consume, clarification_id, chat_id)
+            except (IndexError, KeyError):
+                log.warning("Callback: вариант %s вне диапазона (уточнение %s)", index, clarification_id)
+                await answer("Неизвестный вариант.")
+                return
             except Exception:  # noqa: BLE001
                 log.exception("Не удалось забрать уточнение %s", clarification_id)
         if row is None:
@@ -421,7 +461,8 @@ class TelegramPoller:
         else:
             await answer()
 
-        received_at = utcnow()
+        queued_at = received_at or utcnow()
+        queued_mono = received_mono if received_mono is not None else time.monotonic()
         start_mono = time.monotonic()
         clarification_context: dict[str, Any] | None = None
         if selected is not None:
@@ -451,7 +492,7 @@ class TelegramPoller:
             user_name=user_name,
             username=username,
             message=original_message,
-            received_at=received_at,
+            received_at=queued_at,
         )
         if selected is not None:
             stage_subtitle = f"Выбрана тема: {selected.title}"
@@ -462,9 +503,9 @@ class TelegramPoller:
         record.stages.append(
             make_stage("telegram_update", stage_subtitle,
                        time.monotonic() - start_mono,
-                       started_at=received_at, finished_at=utcnow())
+                       started_at=queued_at, finished_at=utcnow())
         )
-        record.queued_at = utcnow()
+        record.queued_at = queued_at
         await self._process_incoming(
             record,
             IncomingMessage(
@@ -473,7 +514,7 @@ class TelegramPoller:
                 text=original_message,
                 user_id=user_id,
                 record=record,
-                queued_mono=time.monotonic(),
+                queued_mono=queued_mono,
                 chat_type=chat_type,
                 selected_topic=selected.model_dump() if selected is not None else None,
                 selected_step=selected_step.model_dump() if selected_step is not None else None,
@@ -481,7 +522,7 @@ class TelegramPoller:
                 from_callback=selected is not None,
             ),
             start_mono,
-            received_at,
+            queued_at,
         )
 
     async def _handle_clarification_page(
@@ -544,9 +585,12 @@ class TelegramPoller:
         faq_page_match: re.Match[str] | None,
         faq_step_match: re.Match[str] | None = None,
         answer: Any = None,
+        received_at: Any = None,
+        received_mono: float | None = None,
     ) -> None:
         """Нажатие кнопки готового ответа FAQ, шага или стрелки перелистывания."""
-        received_at = utcnow()
+        queued_at = received_at or utcnow()
+        queued_mono = received_mono if received_mono is not None else time.monotonic()
         start_mono = time.monotonic()
         faq_step: dict[str, Any] | None = None
         if faq_step_match is not None:
@@ -623,16 +667,16 @@ class TelegramPoller:
             user_name=user_name,
             username=username,
             message=callback_text,
-            received_at=received_at,
+            received_at=queued_at,
         )
         record.stages.append(
             make_stage(
                 "telegram_update", stage_subtitle,
                 time.monotonic() - start_mono,
-                started_at=received_at, finished_at=utcnow(),
+                started_at=queued_at, finished_at=utcnow(),
             )
         )
-        record.queued_at = utcnow()
+        record.queued_at = queued_at
         await self._process_incoming(
             record,
             IncomingMessage(
@@ -641,7 +685,7 @@ class TelegramPoller:
                 text="",
                 user_id=user_id,
                 record=record,
-                queued_mono=time.monotonic(),
+                queued_mono=queued_mono,
                 chat_type=chat_type,
                 faq_id=faq_id,
                 faq_page=faq_page,
@@ -650,7 +694,7 @@ class TelegramPoller:
                 from_callback=faq_step is None,
             ),
             start_mono,
-            received_at,
+            queued_at,
         )
 
     async def _reply(self, chat_id: int, text: str) -> None:

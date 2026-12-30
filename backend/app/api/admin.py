@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+import time
 from datetime import datetime
 from typing import Any, Literal
 
@@ -52,10 +53,29 @@ def require_admin_key(request: Request) -> None:
     settings = request.app.state.settings
     expected = settings.admin_key
     if not expected:
-        raise HTTPException(status_code=503, detail="Административный API не настроен (ADMIN_API_KEY)")
-    provided = request.headers.get("X-API-Key", "")
-    if not provided or not secrets.compare_digest(provided, expected):
         raise HTTPException(status_code=401, detail="Неверный или отсутствующий API Key")
+    state = getattr(request.app.state, "admin_auth_failures", None)
+    if state is None:
+        state = {}
+        request.app.state.admin_auth_failures = state
+    client_host = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    window = 60.0
+    max_failures = 10
+    failures = [ts for ts in state.get(client_host, []) if now - ts < window]
+    if len(failures) >= max_failures:
+        state[client_host] = failures
+        raise HTTPException(
+            status_code=429,
+            detail="Слишком много неудачных попыток. Повторите позже.",
+            headers={"Retry-After": str(max(1, int(window - (now - failures[0]))))},
+        )
+    provided = (request.headers.get("X-API-Key") or "").encode("utf-8")
+    if not provided or not secrets.compare_digest(provided, expected.encode("utf-8")):
+        failures.append(now)
+        state[client_host] = failures
+        raise HTTPException(status_code=401, detail="Неверный или отсутствующий API Key")
+    state.pop(client_host, None)
 
 
 def _user_out(user: dict[str, Any]) -> AdminUser:

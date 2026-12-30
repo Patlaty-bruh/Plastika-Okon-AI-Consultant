@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -17,7 +18,7 @@ from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from agent import tracing
 from agent.agent import DocAgent, warmup
@@ -53,28 +54,54 @@ NOISY_LOGGERS = (
 class ProcessRequest(BaseModel):
     """Запрос backend'а к агенту (история и state приходят снаружи)."""
 
-    message: str = ""
-    request_id: str | None = None
-    history: list[Message] = Field(default_factory=list)
+    message: str = Field(default="", max_length=2000)
+    request_id: str | None = Field(default=None, max_length=64)
+    history: list[Message] = Field(default_factory=list, max_length=20)
     state: AgentState | None = None
     selected_topic: SelectedTopic | None = None
     selected_step: SelectedStep | None = None
     clarification: ClarificationContext | None = None
-    faq_id: int | None = None
+    faq_id: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _check_sizes(self) -> "ProcessRequest":
+        total = 0
+        for item in self.history:
+            if len(item.content) > 4000:
+                raise ValueError("Слишком длинное сообщение в истории")
+            total += len(item.content)
+        if total > 20000:
+            raise ValueError("Слишком большой объём истории")
+        if self.state is not None and len(self.state.model_dump_json()) > 32768:
+            raise ValueError("Слишком большое состояние диалога")
+        if self.selected_topic is not None and len(self.selected_topic.title) > 200:
+            raise ValueError("Слишком длинное название темы")
+        if self.selected_step is not None and len(self.selected_step.title) > 200:
+            raise ValueError("Слишком длинное название шага")
+        if self.clarification is not None:
+            if len(self.clarification.original_message) > 2000:
+                raise ValueError("Слишком длинный исходный вопрос")
+            if len(self.clarification.clarification_message or "") > 2000:
+                raise ValueError("Слишком длинное уточнение")
+            if len(self.clarification.topic_options) > 10:
+                raise ValueError("Слишком много вариантов уточнения")
+            if len(self.clarification.model_dump_json()) > 20000:
+                raise ValueError("Слишком большой контекст уточнения")
+        return self
 
 
 class FaqPageRequest(BaseModel):
     """Запрос следующей страницы кнопок шагов для готового ответа FAQ."""
 
-    process_id: int
-    page: int = 0
-    exclude_step_id: int | None = None
+    process_id: int = Field(ge=1)
+    page: int = Field(default=0, ge=0, le=100000)
+    exclude_step_id: int | None = Field(default=None, ge=1)
 
 
 class FaqStepRequest(BaseModel):
     """Запрос метаданных шага, выбранного кнопкой готового ответа FAQ."""
 
-    step_id: int
+    step_id: int = Field(ge=1)
 
 
 def setup_logging(level: str) -> None:
@@ -139,11 +166,21 @@ def build_app(
                 await asyncio.to_thread(close_database_pool)
             tracing.flush_tracing()
 
-    app = FastAPI(title="RAG-агент по документации 1С:ERP", lifespan=lifespan)
+    app = FastAPI(
+        title="RAG-агент по документации 1С:ERP",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
 
     def _check_api_key(x_api_key: str | None) -> None:
         expected = getattr(app.state.settings, "admin_api_key_value", None)
-        if expected and x_api_key != expected:
+        if not expected:
+            log.error("AGENT_ADMIN_API_KEY не задан — запрос к API агента отклонён")
+            raise HTTPException(status_code=503, detail="API агента не настроен")
+        provided = (x_api_key or "").encode("utf-8")
+        if not secrets.compare_digest(provided, expected.encode("utf-8")):
             raise HTTPException(status_code=401, detail="Неверный или отсутствующий API Key")
 
     @app.get("/health")
@@ -242,14 +279,18 @@ def build_app(
             if decision is not None:
                 result = _apply_routing(result, decision, request_id)
             return result
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except AgentError as exc:
-            log.exception("Ошибка агента")
-            raise HTTPException(status_code=502, detail=f"Ошибка агента: {exc}") from exc
-        except RetrievalError as exc:
-            log.exception("Ошибка поиска по базе знаний")
-            raise HTTPException(status_code=503, detail=f"Ошибка поиска: {exc}") from exc
+        except ValueError:
+            log.info("Некорректный запрос request_id=%s", request_id)
+            raise HTTPException(status_code=422, detail="Некорректный запрос") from None
+        except AgentError:
+            log.exception("Ошибка агента request_id=%s", request_id)
+            raise HTTPException(status_code=502, detail="Ошибка обработки запроса") from None
+        except RetrievalError:
+            log.exception("Ошибка поиска по базе знаний request_id=%s", request_id)
+            raise HTTPException(status_code=503, detail="Сервис временно недоступен") from None
+        except Exception:
+            log.exception("Внутренняя ошибка агента request_id=%s", request_id)
+            raise HTTPException(status_code=500, detail="Внутренняя ошибка") from None
 
     @app.post("/process/stream")
     async def process_stream(
@@ -350,26 +391,28 @@ def build_app(
                     if decision is not None:
                         result = _apply_routing(result, decision, request_id)
                     yield json.dumps({"type": "result", "result": result.model_dump()}, ensure_ascii=False) + "\n"
-            except ValueError as exc:
+            except ValueError:
+                log.info("Некорректный потоковый запрос request_id=%s", request_id)
                 yield json.dumps(
-                    {"type": "error", "code": 422, "message": str(exc)}, ensure_ascii=False
-                ) + "\n"
-            except RetrievalError as exc:
-                log.exception("Ошибка поиска по базе знаний")
-                yield json.dumps(
-                    {"type": "error", "code": 503, "message": f"Ошибка поиска: {exc}"},
+                    {"type": "error", "code": 422, "message": "Некорректный запрос", "request_id": request_id},
                     ensure_ascii=False,
                 ) + "\n"
-            except AgentError as exc:
-                log.exception("Ошибка агента")
+            except RetrievalError:
+                log.exception("Ошибка поиска по базе знаний request_id=%s", request_id)
                 yield json.dumps(
-                    {"type": "error", "code": 502, "message": f"Ошибка агента: {exc}"},
+                    {"type": "error", "code": 503, "message": "Сервис временно недоступен", "request_id": request_id},
                     ensure_ascii=False,
                 ) + "\n"
-            except Exception as exc:  # noqa: BLE001
-                log.exception("Необработанная ошибка агента")
+            except AgentError:
+                log.exception("Ошибка агента request_id=%s", request_id)
                 yield json.dumps(
-                    {"type": "error", "code": 500, "message": f"Внутренняя ошибка агента: {exc}"},
+                    {"type": "error", "code": 502, "message": "Ошибка обработки запроса", "request_id": request_id},
+                    ensure_ascii=False,
+                ) + "\n"
+            except Exception:  # noqa: BLE001
+                log.exception("Необработанная ошибка агента request_id=%s", request_id)
+                yield json.dumps(
+                    {"type": "error", "code": 500, "message": "Внутренняя ошибка", "request_id": request_id},
                     ensure_ascii=False,
                 ) + "\n"
 
@@ -406,8 +449,11 @@ def build_app(
         resolver = getattr(app.state, "step_resolver", None) or _resolve_faq_step
         try:
             return await asyncio.to_thread(resolver, int(request.step_id))
-        except (KeyError, ValueError) as exc:
-            raise HTTPException(status_code=404, detail="Шаг не найден") from exc
+        except (KeyError, ValueError):
+            raise HTTPException(status_code=404, detail="Шаг не найден") from None
+        except Exception:
+            log.exception("Ошибка получения шага FAQ id=%s", request.step_id)
+            raise HTTPException(status_code=503, detail="Сервис временно недоступен") from None
 
     @app.post("/faq/page", response_model=FaqPage)
     async def faq_page(
@@ -438,9 +484,9 @@ def build_app(
             )
         except (KeyError, ValueError):
             return empty
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             log.exception("Ошибка получения страницы FAQ")
-            raise HTTPException(status_code=503, detail=f"Ошибка FAQ: {exc}") from exc
+            raise HTTPException(status_code=503, detail="Сервис временно недоступен") from None
 
     return app
 

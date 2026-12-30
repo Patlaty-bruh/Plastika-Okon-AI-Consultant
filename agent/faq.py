@@ -30,6 +30,7 @@ from agent.schemas import (
     ImageBlock,
     TextBlock,
 )
+from agent.paths import safe_path
 from rag1c.config import PROJECT_ROOT, Settings
 from rag1c.embeddings import get_embedder
 from rag1c.store import KnowledgeStore
@@ -111,18 +112,14 @@ class FAQResolution:
     timings: dict[str, float] = field(default_factory=dict)
 
 
-def _resolve_doc_path(settings: Settings, path_value: str) -> Path:
-    path = Path(path_value)
-    if path.is_absolute():
-        return path
-    return settings.docs_dir / path
+def _resolve_doc_path(settings: Settings, path_value: str) -> Path | None:
+    return safe_path(settings.docs_dir, path_value, suffixes={".docx", ".pdf"})
 
 
-def _resolve_image_path(path_value: str) -> Path:
-    path = Path(path_value)
-    if path.is_absolute():
-        return path
-    return PROJECT_ROOT / path
+def _resolve_image_path(path_value: str) -> Path | None:
+    return safe_path(
+        PROJECT_ROOT, path_value, suffixes={".png", ".jpg", ".jpeg", ".webp", ".gif"}
+    )
 
 
 def _normalize_question(question: str) -> str:
@@ -485,7 +482,7 @@ class FAQService:
         source_name = str(process.get("source_file_name") or "").strip()
         if source_path:
             abs_path = _resolve_doc_path(self._settings, source_path)
-            if abs_path.is_file():
+            if abs_path is not None:
                 attachments.append(
                     Attachment(
                         type="file",

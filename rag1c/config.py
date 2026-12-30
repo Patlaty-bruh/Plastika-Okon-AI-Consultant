@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -76,6 +76,18 @@ class Settings(BaseSettings):
     # Валидатор сообщений (мусор не должен доходить до embeddings/LLM).
     message_max_chars: int = 2000
     message_max_repeat_run: int = 8
+
+    # Ключ внутреннего HTTP API агента (X-API-Key). Читается из AGENT_ADMIN_API_KEY.
+    admin_api_key: SecretStr | None = Field(
+        None, validation_alias=AliasChoices("AGENT_ADMIN_API_KEY")
+    )
+
+    @property
+    def admin_api_key_value(self) -> str | None:
+        if self.admin_api_key is None:
+            return None
+        value = self.admin_api_key.get_secret_value().strip()
+        return value or None
 
     log_level: str = "INFO"
 

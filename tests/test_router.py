@@ -233,6 +233,7 @@ def _fixture(tmp: Path, vectors: dict[str, list[float]] | None = None, **setting
         "faq_search_limit": 5,
     }
     settings_kwargs.update(settings_overrides)
+    settings_kwargs.setdefault("admin_api_key", "test-router-key")
     settings = Settings(**settings_kwargs)
     service = FAQService(settings, store=store, embedder=embedder)
     router = MessageRouter(settings, faq=service)
@@ -615,7 +616,7 @@ def api_routes_direct_response_and_faq_without_calling_agent() -> None:
         service.create(question, "Ответ FAQ", process_id=PROCESS_ID)
         agent = _FakeDocAgent()
         app = build_app(agent=agent, settings=settings, router=router)
-        with TestClient(app) as client:
+        with TestClient(app, headers={"X-API-Key": "test-router-key"}) as client:
             direct = client.post("/process", json={"message": "привет", "request_id": "req_direct"})
             assert direct.status_code == 200, direct.text
             body = direct.json()
@@ -641,10 +642,8 @@ def api_routes_direct_response_and_faq_without_calling_agent() -> None:
             assert garbage.json()["routing"]["reason"] == "invalid"
 
             fallback = client.post(
-                "/process", json={"message": "Совершенно новый вопрос", "request_id": "req_agent"},
-                headers={"X-API-Key": ""},
+                "/process", json={"message": "Совершенно новый вопрос", "request_id": "req_agent"}
             )
-            # без ключа (если он не задан в тестовых настройках) запрос должен дойти до агента
             assert fallback.status_code == 200, fallback.text
             assert fallback.json()["routing"]["reason"] == "agent_fallback"
 
@@ -766,7 +765,7 @@ def api_opens_faq_by_button_and_returns_page_buttons() -> None:
         )
         agent = _FakeDocAgent()
         app = build_app(agent=agent, settings=settings, router=router)
-        with TestClient(app) as client:
+        with TestClient(app, headers={"X-API-Key": "test-router-key"}) as client:
             opened = client.post(
                 "/process",
                 json={"message": "", "faq_id": process_entry.id, "request_id": "req_btn"},
@@ -811,7 +810,7 @@ def api_faq_step_resolves_button_to_selected_step() -> None:
         app = build_app(
             agent=agent, settings=settings, router=router, step_resolver=resolver
         )
-        with TestClient(app) as client:
+        with TestClient(app, headers={"X-API-Key": "test-router-key"}) as client:
             ok = client.post("/faq/step", json={"step_id": STEP_2})
             assert ok.status_code == 200, ok.text
             body = ok.json()

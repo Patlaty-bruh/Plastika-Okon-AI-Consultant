@@ -1,5 +1,6 @@
-# Три сервиса: database (PostgreSQL + pgvector), agent (RAG HTTP API), backend (Telegram-шлюз).
-# Backend получает сообщения через Long Polling (getUpdates) — домен, HTTPS и Nginx не нужны.
+# Сервисы: database (PostgreSQL + pgvector), agent (RAG HTTP API), backend (Telegram-шлюз),
+# ngrok (только профиль webhook: публичный HTTPS-туннель к /webhook).
+# Backend принимает Telegram Webhook (или Long Polling, если TELEGRAM_POLLING_ENABLED=true).
 # Запуск: docker compose up -d --build
 #
 # Сети:
@@ -44,6 +45,15 @@ services:
       POSTGRES_HOST: database
       POSTGRES_PORT: 5432
       HF_HOME: /app/.cache/huggingface
+      # Агент не получает Telegram/ngrok/админский секреты (значения из .env перекрыты пустыми)
+      TELEGRAM_BOT_TOKEN: ""
+      TELEGRAM_WEBHOOK_SECRET: ""
+      TELEGRAM_API_BASE: ""
+      ALLOWED_CHAT_ID: ""
+      TELEGRAM_POLLING_ENABLED: "false"
+      NGROK_AUTHTOKEN: ""
+      ADMIN_API_KEY: ""
+      AGENT_URL: ""
     depends_on:
       database:
         condition: service_healthy
@@ -77,6 +87,9 @@ services:
       AGENT_URL: http://agent:8000
       KNOWLEDGE_BASE_PATH: /app/Документация для консультанта
       IMAGES_PATH: /app/data/images
+      # Backend не получает ключ DeepSeek и токен ngrok
+      DEEPSEEK_API: ""
+      NGROK_AUTHTOKEN: ""
     depends_on:
       database:
         condition: service_healthy
@@ -100,7 +113,17 @@ services:
     image: ngrok/ngrok:latest
     container_name: consultant-ngrok
     restart: unless-stopped
-    command: ["http", "backend:8000", "--log", "stdout"]
+    # Публичный туннель включается только явно: docker compose --profile webhook up -d
+    profiles: ["webhook"]
+    command:
+      - "http"
+      - "backend:8000"
+      - "--log"
+      - "stdout"
+      - "--traffic-policy-file"
+      - "/etc/ngrok/policy.yml"
+    volumes:
+      - ./ngrok-policy.yml:/etc/ngrok/policy.yml:ro
     environment:
       NGROK_AUTHTOKEN: ${NGROK_AUTHTOKEN}
     depends_on:

@@ -202,9 +202,35 @@ class StreamingResponseParser:
                     if pos + 6 > len(self.buf):
                         break
                     try:
-                        out.append(json.loads('"\\u' + self.buf[pos + 2 : pos + 6] + '"'))
-                    except json.JSONDecodeError as exc:
+                        code = int(self.buf[pos + 2 : pos + 6], 16)
+                    except ValueError as exc:
                         raise AgentLLMError("Некорректная escape-последовательность в ответе LLM") from exc
+                    if 0xD800 <= code <= 0xDBFF:
+                        # high surrogate: ждём следующую пару escape-последовательностей (эмодзи)
+                        if pos + 12 > len(self.buf):
+                            tail = self.buf[pos + 6 :]
+                            if tail and not tail.startswith("\\"):
+                                out.append("\ufffd")
+                                pos += 6
+                                continue
+                            break
+                        if self.buf[pos + 6 : pos + 8] == "\\u":
+                            try:
+                                low = int(self.buf[pos + 8 : pos + 12], 16)
+                            except ValueError as exc:
+                                raise AgentLLMError("Некорректная escape-последовательность в ответе LLM") from exc
+                            if 0xDC00 <= low <= 0xDFFF:
+                                out.append(chr(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)))
+                                pos += 12
+                                continue
+                        out.append("\ufffd")
+                        pos += 6
+                        continue
+                    if 0xDC00 <= code <= 0xDFFF:
+                        out.append("\ufffd")
+                        pos += 6
+                        continue
+                    out.append(chr(code))
                     pos += 6
                     continue
                 if escape not in _ESCAPES:

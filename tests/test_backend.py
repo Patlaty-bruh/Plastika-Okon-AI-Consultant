@@ -604,15 +604,18 @@ def queue_overflow_keeps_polling() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         store = FakeStore()
         batch = [_update(i, f"в{i}") for i in range(1, 6)]
-        telegram = FakeTelegram([batch])
-        agent = FakeAgent(delay=0.3)
-        app = _run_polling(_settings(Path(tmp), queue_maxsize=1), telegram, store, agent)
+        # Telegram повторно отдаёт неподтверждённую пачку, пока offset не сдвинется
+        telegram = FakeTelegram([list(batch) for _ in range(30)])
+        agent = FakeAgent(delay=0.05)
+        app = _run_polling(
+            _settings(Path(tmp), queue_maxsize=1, telegram_poll_retry_seconds=0.02),
+            telegram, store, agent,
+        )
         with TestClient(app) as client:
-            # poller продолжает опрашивать Telegram и подтверждает все обновления, несмотря на переполнение
+            _wait_until(lambda: len(agent.calls) == 5, timeout=20)
             _wait_until(lambda: telegram.offsets and telegram.offsets[-1] == 6, timeout=20)
-            _wait_until(lambda: len(telegram.offsets) >= 10, timeout=20)
             client.get("/health")
-        assert 1 <= len(agent.calls) < 5, agent.calls
+        assert sorted(call[0] for call in agent.calls) == [f"в{i}" for i in range(1, 6)]
         assert all(uid in store.updates for uid in range(1, 6))
 
 
