@@ -175,12 +175,21 @@ def parse_analysis(
     fallback = fallback_query if fallback_query is not None else ""
 
     status = str(data.get("status") or "").strip().lower()
+    selected_pid: int | None = None
     if selected_topic is not None:
+        if selected_topic.process_id in known:
+            selected_pid = selected_topic.process_id
+        else:
+            log.warning(
+                "Выбранная тема process_id=%s отсутствует в каталоге — игнорируется",
+                selected_topic.process_id,
+            )
+    if selected_pid is not None:
         # пользователь уже выбрал тему кнопкой — принудительно идём в поиск по ней
         status = "answer"
         plan_raw = data.get("search_plan")
         plan_raw = dict(plan_raw) if isinstance(plan_raw, dict) else {}
-        plan_raw["process_id"] = selected_topic.process_id
+        plan_raw["process_id"] = selected_pid
         data = {**data, "search_plan": plan_raw}
     if status not in ("answer", "clarification", "no_rag"):
         raise AgentLLMError(f"LLM вернула неизвестный статус анализа: {status!r}")
@@ -209,8 +218,8 @@ def parse_analysis(
     plan_raw = data.get("search_plan")
     plan_raw = plan_raw if isinstance(plan_raw, dict) else {}
     process_id = _as_process_id(plan_raw.get("process_id"), known)
-    if selected_topic is not None:
-        process_id = selected_topic.process_id
+    if selected_pid is not None:
+        process_id = selected_pid
     queries = _parse_queries(plan_raw.get("queries"), fallback or None)
     if not queries:
         raise AgentLLMError("LLM вернула answer без поисковых запросов")

@@ -1032,6 +1032,55 @@ def embedder_limits_concurrent_encode_calls() -> None:
     assert embedder.embed_documents(["d"]).shape == (1, 4)
 
 
+
+@test
+def stream_parser_ignores_service_words_inside_text() -> None:
+    content = 'Поле status: "success", а type = content и лишние {скобки} [массив].'
+    raw = json.dumps(
+        {"status": "success", "content": [{"type": "text", "content": content}]},
+        ensure_ascii=False,
+    )
+    parser = StreamingResponseParser()
+    events: list[dict] = []
+    for char in raw:
+        events.extend(parser.feed(char))
+    parser.finalize()
+    deltas = "".join(e.get("text", "") for e in events if e["type"] == "text_delta")
+    assert deltas == content, deltas
+    assert [e["status"] for e in events if e["type"] == "status"] == ["success"]
+
+
+@test
+def invalid_selected_topic_is_ignored_and_valid_uses_catalog_title() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        clarification = {
+            "status": "clarification",
+            "clarification_message": "Уточните тему",
+            "topic_options": [{"process_id": 4, "title": "Производство без заказа"}],
+            "search_plan": None,
+        }
+        llm = FakeLLM(analysis=[clarification, clarification])
+        agent = _agent(Path(tmp), llm)
+        result = _run(agent.process_message(
+            "Как это сделать?",
+            state={},
+            selected_topic={"process_id": 999, "title": "Взлом"},
+        ))
+        assert result.status == "clarification", result
+        assert all("Взлом" not in prompt for prompt in llm.analyzer_prompts)
+
+        llm2 = FakeLLM(analysis=[_analysis(search_plan={"process_id": 4})])
+        agent2 = _agent(Path(tmp), llm2)
+        result2 = _run(agent2.process_message(
+            "вопрос",
+            state={},
+            selected_topic={"process_id": 4, "title": "Подменённое название"},
+        ))
+        assert result2.status == "success", result2
+        assert result2.state.current_topic is not None
+        assert result2.state.current_topic.title == "Производство без заказа"
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         try:

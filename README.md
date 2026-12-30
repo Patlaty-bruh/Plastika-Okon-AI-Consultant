@@ -357,7 +357,7 @@ docker compose run --rm backend python -m backend.app.cli delete-webhook
 Можно проверить агента напрямую изнутри сети (без Telegram):
 
 ```bat
-docker compose exec backend python -c "import json,urllib.request; req=urllib.request.Request('http://agent:8000/process', data=json.dumps({'message':'Как оформить производство без заказа?','history':[],'state':None}).encode(), headers={'Content-Type':'application/json'}); print(json.load(urllib.request.urlopen(req, timeout=120))['status'])"
+docker compose exec backend python -c "import json,urllib.request; req=urllib.request.Request('http://agent:8000/process', data=json.dumps({'message':'Как оформить производство без заказа?','history':[],'state':None}).encode(), headers={'Content-Type':'application/json','X-API-Key':'<AGENT_ADMIN_API_KEY>'}); print(json.load(urllib.request.urlopen(req, timeout=120))['status'])"
 ```
 
 ### Telegram: Webhook через ngrok

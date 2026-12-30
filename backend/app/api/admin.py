@@ -9,10 +9,10 @@ import asyncio
 import logging
 import secrets
 import time
-from datetime import datetime
-from typing import Any, Literal
+from datetime import date, datetime, time as dt_time, timedelta, timezone, tzinfo
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 
 from backend.app.admin_schemas import (
     AddUserPayload,
@@ -33,7 +33,7 @@ from backend.app.admin_schemas import (
     UserRequestsResponse,
     UsersListResponse,
 )
-from backend.app.services.admin_service import AdminService
+from backend.app.services.admin_service import AdminService, tz_for
 from backend.app.database.admin_store import UserAlreadyExists
 
 log = logging.getLogger(__name__)
@@ -92,13 +92,33 @@ def _user_out(user: dict[str, Any]) -> AdminUser:
     )
 
 
-def _parse_date(value: str | None) -> datetime | None:
+TelegramIdPath = Annotated[int, Path(ge=1, le=9223372036854775807)]
+
+
+def _parse_date(
+    value: str | None,
+    *,
+    tz: tzinfo | None = None,
+    end_of_day: bool = False,
+) -> datetime | None:
+    """Разобрать дату фильтра в часовом поясе админки (date-to — следующий день, не включая)."""
     if not value:
         return None
+    zone = tz or timezone.utc
+    text = value.strip()
     try:
-        return datetime.fromisoformat(value)
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            day = date.fromisoformat(text)
+            result = datetime.combine(day, dt_time.min, tzinfo=zone)
+            if end_of_day:
+                result += timedelta(days=1)
+            return result
+        parsed = datetime.fromisoformat(text)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=f"Некорректная дата: {value}") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=zone)
+    return parsed
 
 
 def build_admin_router() -> APIRouter:
@@ -161,14 +181,14 @@ def build_admin_router() -> APIRouter:
         return _user_out(user)
 
     @router.get("/users/{user_id}", response_model=AdminUser)
-    async def get_user(request: Request, user_id: int) -> AdminUser:
+    async def get_user(request: Request, user_id: TelegramIdPath) -> AdminUser:
         user = await asyncio.to_thread(_admin_store(request).get_user, user_id)
         if user is None:
             raise HTTPException(status_code=404, detail="Пользователь не найден")
         return _user_out(user)
 
     @router.patch("/users/{user_id}", response_model=AdminUser)
-    async def update_user(request: Request, user_id: int, payload: UpdateUserPayload) -> AdminUser:
+    async def update_user(request: Request, user_id: TelegramIdPath, payload: UpdateUserPayload) -> AdminUser:
         user = await asyncio.to_thread(
             _admin_store(request).update_user,
             user_id,
@@ -181,7 +201,7 @@ def build_admin_router() -> APIRouter:
 
     @router.patch("/users/{user_id}/status", response_model=AdminUser)
     async def update_user_status(
-        request: Request, user_id: int, payload: UpdateUserStatusPayload
+        request: Request, user_id: TelegramIdPath, payload: UpdateUserStatusPayload
     ) -> AdminUser:
         user = await asyncio.to_thread(_admin_store(request).set_user_status, user_id, payload.status)
         if user is None:
@@ -191,7 +211,7 @@ def build_admin_router() -> APIRouter:
     @router.get("/users/{user_id}/requests", response_model=UserRequestsResponse)
     async def user_requests(
         request: Request,
-        user_id: int,
+        user_id: TelegramIdPath,
         page: int = Query(1, ge=1),
         pageSize: int = Query(50, ge=1, le=500),
     ) -> UserRequestsResponse:
@@ -262,8 +282,12 @@ def build_admin_router() -> APIRouter:
         items, total = await asyncio.to_thread(
             _admin_store(request).list_errors,
             component=component,
-            date_from=_parse_date(dateFrom),
-            date_to=_parse_date(dateTo),
+            date_from=_parse_date(
+                dateFrom, tz=tz_for(request.app.state.settings)
+            ),
+            date_to=_parse_date(
+                dateTo, tz=tz_for(request.app.state.settings), end_of_day=True
+            ),
             page=page,
             page_size=pageSize,
         )

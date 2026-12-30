@@ -2139,6 +2139,130 @@ def dispatcher_cancels_long_handler_after_grace_period() -> None:
     asyncio.run(scenario())
 
 
+
+@test
+def long_history_is_trimmed_before_agent_request() -> None:
+    """История > 20k символов не должна приводить к 422 от агента (регресс длинных диалогов)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        store = FakeStore()
+        for index in range(20):
+            role = "user" if index % 2 == 0 else "assistant"
+            store.messages.append((CHAT_ID, role, f"сообщение-{index} " + "а" * 1200))
+        telegram, agent = FakeTelegram(), FakeAgent()
+        settings = _settings(
+            Path(tmp),
+            telegram_polling_enabled=False,
+            telegram_webhook_secret="test-webhook-secret",
+        )
+        app = _run_polling(settings, telegram, store, agent)
+        headers = {"X-Telegram-Bot-Api-Secret-Token": "test-webhook-secret"}
+        with TestClient(app) as client:
+            response = client.post("/webhook", headers=headers, json=_update(1, "новый вопрос"))
+            assert response.status_code == 200, response.text
+            _wait_until(lambda: len(telegram.sent) >= 1)
+        history = agent.calls[0][1]
+        assert history, "история не должна быть пустой"
+        assert len(history) <= 20
+        assert all(len(message.content) <= 4000 for message in history)
+        assert sum(len(message.content) for message in history) <= 20000
+        assert history[-1].content.startswith("сообщение-19 ")
+
+
+@test
+def admin_search_escapes_like_and_dates_respect_timezone() -> None:
+    from zoneinfo import ZoneInfo
+    from backend.app.api.admin import _parse_date
+    from backend.app.database.admin_store import _like_pattern
+
+    assert _like_pattern("100%_x\\") == "%100\\%\\_x\\\\%"
+    tz = ZoneInfo("Europe/Moscow")
+    start = _parse_date("2026-12-30", tz=tz)
+    end = _parse_date("2026-12-30", tz=tz, end_of_day=True)
+    assert start is not None and start.isoformat() == "2026-12-30T00:00:00+03:00"
+    assert end is not None and end.isoformat() == "2026-12-31T00:00:00+03:00"
+
+
+@test
+def worker_finalizes_request_log_when_handler_raises() -> None:
+    async def run() -> None:
+        saved: list[dict] = []
+
+        class FakeAdminStore:
+            def save_request(self, row):
+                saved.append(row)
+
+        class ExplodingStore(FakeStore):
+            def load_dialog(self, chat_id, limit):
+                raise RuntimeError("boom")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            telegram = FakeTelegram()
+            from backend.app.services.requests import RequestRecord, utcnow
+            from backend.app.services.worker import IncomingMessage, MessageWorker
+
+            worker = MessageWorker(
+                settings, agent=FakeAgent(), telegram=telegram,
+                store=ExplodingStore(), admin_store=FakeAdminStore(),
+            )
+            record = RequestRecord(
+                request_id="req_fail", chat_id=CHAT_ID, user_id=USER_ID,
+                user_name="Имя", username="user", message="вопрос", received_at=utcnow(),
+            )
+            await worker.handle_message(IncomingMessage(
+                update_id=1, chat_id=CHAT_ID, text="вопрос", user_id=USER_ID, record=record,
+            ))
+            assert saved, "запись об ошибке не сохранена в request_log"
+            row = saved[-1]
+            assert row["status"] == "error"
+            assert row["finished_at"] is not None
+            assert "RuntimeError" in (row["error"] or "")
+            assert any(stage["key"] == "telegram_send" for stage in row["stages"])
+
+    asyncio.run(run())
+
+
+@test
+def worker_finalizes_request_log_on_cancellation() -> None:
+    async def run() -> None:
+        saved: list[dict] = []
+
+        class FakeAdminStore:
+            def save_request(self, row):
+                saved.append(row)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(Path(tmp))
+            telegram = FakeTelegram()
+            agent = FakeAgent(delay=10.0)
+            from backend.app.services.requests import RequestRecord, utcnow
+            from backend.app.services.worker import IncomingMessage, MessageWorker
+
+            worker = MessageWorker(
+                settings, agent=agent, telegram=telegram,
+                store=FakeStore(), admin_store=FakeAdminStore(),
+            )
+            record = RequestRecord(
+                request_id="req_cancel", chat_id=CHAT_ID, user_id=USER_ID,
+                user_name="Имя", username="user", message="долгий", received_at=utcnow(),
+            )
+            task = asyncio.create_task(worker.handle_message(IncomingMessage(
+                update_id=1, chat_id=CHAT_ID, text="долгий", user_id=USER_ID, record=record,
+            )))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            assert saved, "запись отменённого запроса не сохранена"
+            row = saved[-1]
+            assert row["status"] == "error"
+            assert "отменена" in (row["error"] or "").lower()
+
+    asyncio.run(run())
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         try:

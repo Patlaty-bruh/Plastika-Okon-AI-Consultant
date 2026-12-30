@@ -18,6 +18,12 @@ from backend.app.database.pool import DatabasePool
 
 log = logging.getLogger(__name__)
 
+
+def _like_pattern(value: str) -> str:
+    """Шаблон ILIKE: экранирует %, _ и \\, чтобы поиск искал буквальный ввод."""
+    escaped = value.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS telegram_users (
     telegram_id      BIGINT PRIMARY KEY,
@@ -202,12 +208,14 @@ class AdminStore:
     def list_users(
         self, *, search: str = "", status: str = "", page: int = 1, page_size: int = 20
     ) -> tuple[list[dict[str, Any]], int]:
-        pattern = f"%{search.strip()}%"
+        text = search.strip()
+        pattern = _like_pattern(text)
         where = [
-            "(%s = '' OR u.name ILIKE %s OR u.username ILIKE %s OR u.telegram_id::text ILIKE %s)",
+            "(%s = '' OR u.name ILIKE %s ESCAPE '\\' OR u.username ILIKE %s ESCAPE '\\' "
+            "OR u.telegram_id::text ILIKE %s ESCAPE '\\')",
             "(%s = '' OR u.status = %s)",
         ]
-        params: list[Any] = [search.strip(), pattern, pattern, pattern, status, status]
+        params: list[Any] = [text, pattern, pattern, pattern, status, status]
         where_sql = " WHERE " + " AND ".join(where)
         offset = (page - 1) * page_size
         with self._pool.connection() as conn:
@@ -273,8 +281,11 @@ class AdminStore:
         params: list[Any] = []
         text = search.strip()
         if text:
-            where.append("(r.request_id ILIKE %s OR r.message ILIKE %s)")
-            params += [f"%{text}%", f"%{text}%"]
+            pattern = _like_pattern(text)
+            where.append(
+                "(r.request_id ILIKE %s ESCAPE '\\' OR r.message ILIKE %s ESCAPE '\\')"
+            )
+            params += [pattern, pattern]
         if status:
             where.append("r.status = %s")
             params.append(status)

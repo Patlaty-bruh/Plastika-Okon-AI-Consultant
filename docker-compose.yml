@@ -12,7 +12,7 @@ name: consultant_rag
 
 services:
   database:
-    image: pgvector/pgvector:pg17
+    image: pgvector/pgvector:pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
     container_name: consultant-rag-db
     restart: unless-stopped
     environment:
@@ -110,7 +110,7 @@ services:
     networks: [internal, outbound]
 
   ngrok:
-    image: ngrok/ngrok:latest
+    image: ngrok/ngrok:latest@sha256:4df1fd68f6dfbcea2e43febba850269c308ae5cae6bc4f64486d17e818e39bb9
     container_name: consultant-ngrok
     restart: unless-stopped
     # Публичный туннель включается только явно: docker compose --profile webhook up -d

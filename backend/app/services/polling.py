@@ -26,10 +26,7 @@ log = logging.getLogger(__name__)
 
 UNSUPPORTED_REPLY = "Поддерживаются только текстовые сообщения. Напишите вопрос текстом."
 
-import re
-
 CALLBACK_RE = re.compile(r"^clr:([0-9a-f]{8}):(\d{1,3})$")
-CALLBACK_PATTERN = re.compile(r"^clr:([0-9a-f]{8}):(\d{1,3})$")
 CLARIFICATION_PAGE_RE = re.compile(r"^clrpg:([0-9a-f]{8}):(\d{1,3})$")
 FAQ_CALLBACK_RE = re.compile(r"^faq:(\d{1,9})$")
 FAQ_STEP_CALLBACK_RE = re.compile(r"^faqstep:(\d{1,9})$")
@@ -278,25 +275,6 @@ class TelegramPoller:
             start_mono,
             queued_at,
         )
-
-    async def _handle_overflow(
-        self, update_id: int | None, record: RequestRecord, received_at: Any
-    ) -> None:
-        log.error("Polling: сообщение update_id=%s не принято (очередь переполнена)", update_id)
-        record.stages.append(
-            make_stage("backend", "Очередь переполнена", 0.0,
-                       status="error", error="Очередь переполнена",
-                       started_at=received_at, finished_at=utcnow())
-        )
-        if self._admin_store is not None:
-            record.status = "error"
-            record.error = "Очередь переполнена"
-            record.finished_at = utcnow()
-            record.duration_sec = (record.finished_at - received_at).total_seconds()
-            try:
-                await asyncio.to_thread(self._admin_store.save_request, record.to_row())
-            except Exception:  # noqa: BLE001
-                log.exception("Не удалось сохранить запрос %s в журнал", record.request_id)
 
     async def _track_user(self, user_id: int | None, user_name: str, username: str) -> None:
         if self._admin_store is not None and user_id is not None:

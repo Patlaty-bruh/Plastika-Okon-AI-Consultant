@@ -1,4 +1,4 @@
-"""Последовательная обработка сообщений Telegram: одна очередь и один consumer."""
+"""Обработка одного сообщения Telegram: очередь, порядок чатов и лимиты — в UpdateDispatcher."""
 
 from __future__ import annotations
 
@@ -40,6 +40,27 @@ START_REPLY = (
 CLEAR_CONTEXT_REPLY = "Контекст диалога очищен. Можете задать новый вопрос."
 CLEAR_CONTEXT_ERROR_REPLY = "Не удалось очистить контекст диалога. Попробуйте позже."
 HANDLED_COMMANDS = ("start", "clearcontext")
+
+# Лимиты ProcessRequest агента: одно сообщение <= 4000, вся история <= 20000 символов.
+AGENT_HISTORY_MAX_MESSAGES = 20
+AGENT_HISTORY_MESSAGE_MAX_CHARS = 4000
+AGENT_HISTORY_TOTAL_MAX_CHARS = 20000
+
+
+def _trim_history_for_agent(history: list[Message]) -> list[Message]:
+    """Обрезать историю под лимиты API агента, сохраняя самые свежие сообщения."""
+    trimmed: list[Message] = []
+    total = 0
+    for message in reversed(history[-AGENT_HISTORY_MAX_MESSAGES:]):
+        content = message.content or ""
+        if len(content) > AGENT_HISTORY_MESSAGE_MAX_CHARS:
+            content = content[: AGENT_HISTORY_MESSAGE_MAX_CHARS - 1] + "…"
+        if total + len(content) > AGENT_HISTORY_TOTAL_MAX_CHARS:
+            break
+        trimmed.append(message.model_copy(update={"content": content}))
+        total += len(content)
+    trimmed.reverse()
+    return trimmed
 
 
 def _faq_keyboard(buttons: list[FaqButton]) -> dict[str, Any]:
@@ -347,6 +368,58 @@ class MessageWorker:
 
     async def handle_message(self, item: IncomingMessage) -> None:
         record = item.record
+        try:
+            await self._process_message(item)
+        except asyncio.CancelledError:
+            await self._finalize_aborted(item, record, "Задача отменена при остановке")
+            raise
+        except Exception as exc:  # noqa: BLE001 — ошибка одного сообщения не должна ронять диспетчер
+            log.exception(
+                "Ошибка обработки сообщения (update_id=%s, chat_id=%s)",
+                item.update_id, item.chat_id,
+            )
+            await self._finalize_failed(item, record, exc)
+
+    async def _finalize_aborted(
+        self, item: IncomingMessage, record: RequestRecord | None, error: str
+    ) -> None:
+        if record is None or record.finished_at is not None:
+            return
+        record.stages.append(
+            make_stage("queue", "Задача отменена", 0.0, status="error", error=error)
+        )
+        try:
+            await asyncio.shield(self._finalize(record, status="error", error=error))
+        except asyncio.CancelledError:
+            pass
+        except Exception:  # noqa: BLE001
+            log.exception("Не удалось сохранить отменённый запрос %s", record.request_id)
+
+    async def _finalize_failed(
+        self, item: IncomingMessage, record: RequestRecord | None, exc: Exception
+    ) -> None:
+        if record is None or record.finished_at is not None:
+            return
+        already_replied = any(stage.get("key") == "telegram_send" for stage in record.stages)
+        if not already_replied:
+            send_started = time.monotonic()
+            send_error: str | None = None
+            try:
+                _, send_error = await self._send_text(item.chat_id, ERROR_REPLY)
+            except Exception as send_exc:  # noqa: BLE001
+                send_error = str(send_exc)
+                log.exception("Не удалось отправить сообщение об ошибке (chat_id=%s)", item.chat_id)
+            record.stages.append(
+                self._send_stage(time.monotonic() - send_started, send_error)
+            )
+        detail = f"{type(exc).__name__}: {str(exc)[:300]}"
+        record.stages.append(
+            make_stage("backend", "Ошибка обработки сообщения", 0.0, status="error", error=detail)
+        )
+        await self._finalize(record, status="error", error=detail)
+
+    async def _process_message(self, item: IncomingMessage) -> None:
+        record = item.record
         started_wall = utcnow()
         started_mono = time.monotonic()
         if record is not None:
@@ -376,6 +449,7 @@ class MessageWorker:
         history, state = await asyncio.to_thread(
             self._store.load_dialog, item.chat_id, self._settings.history_limit
         )
+        history = _trim_history_for_agent(history)
         clarification: ClarificationContext | None = None
         if item.clarification_context is not None:
             clarification = ClarificationContext.model_validate(item.clarification_context)
@@ -1015,6 +1089,8 @@ class MessageWorker:
         agent_status: str | None = None,
         error: str | None = None,
     ) -> None:
+        if record.finished_at is not None:
+            return
         finished = utcnow()
         record.status = status
         record.error = error

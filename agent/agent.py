@@ -288,6 +288,23 @@ class DocAgent:
         except Exception:  # noqa: BLE001 — без каталога работаем без кнопок и привязки к процессу
             log.warning("Не удалось загрузить каталог процессов", exc_info=True)
             process_catalog = []
+        if selected is not None:
+            match = next((ref for ref in process_catalog if ref.id == selected.process_id), None)
+            if match is None:
+                log.warning(
+                    "selected_topic process_id=%s отсутствует в каталоге — игнорируется",
+                    selected.process_id,
+                )
+                selected = None
+            else:
+                selected = SelectedTopic(process_id=match.id, title=match.title)
+        if selected_step is not None and process_catalog:
+            if not any(ref.id == selected_step.process_id for ref in process_catalog):
+                log.warning(
+                    "selected_step process_id=%s отсутствует в каталоге — игнорируется",
+                    selected_step.process_id,
+                )
+                selected_step = None
         if selected_step is not None:
             # Шаг выбран кнопкой: план строим сразу, без LLM №1 — работает даже с пустой историей
             queries = [selected_step.title]
@@ -371,7 +388,7 @@ class DocAgent:
                 fallback_topic = CurrentTopic(title=top.title, process_id=top.id)
 
         if execution.status != "success":
-            new_state = self._state_after_failure(prev_state, plan, selected)
+            new_state = await self._state_after_failure(prev_state, plan, selected)
             yield {
                 "type": "result",
                 "result": _result_dict(
@@ -485,7 +502,7 @@ class DocAgent:
         metrics.set_found(len(execution.chunks), len(execution.steps), len(execution.processes))
         return execution
 
-    def _state_after_failure(
+    async def _state_after_failure(
         self, prev_state: AgentState, plan: SearchPlan, selected: SelectedTopic | None
     ) -> AgentState:
         if selected is not None:
@@ -493,23 +510,24 @@ class DocAgent:
                 current_topic=CurrentTopic(title=selected.title, process_id=selected.process_id)
             )
         if plan.process_id is not None:
-            title = self._catalog_title(plan.process_id)
+            title = await self._catalog_title(plan.process_id)
             if title:
                 return AgentState(
                     current_topic=CurrentTopic(title=title, process_id=plan.process_id)
                 )
         return prev_state
 
-    def _catalog_title(self, process_id: int) -> str | None:
+    async def _catalog_title(self, process_id: int) -> str | None:
         try:
-            for ref in self._process_catalog():
+            catalog = await asyncio.to_thread(self._process_catalog)
+            for ref in catalog:
                 if ref.id == process_id:
                     return ref.title
         except Exception:  # noqa: BLE001 — название темы не критично
             log.warning("Не удалось получить каталог процессов для темы", exc_info=True)
         return None
 
-    def _state_after_success(
+    async def _state_after_success(
         self,
         prev_state: AgentState,
         plan: SearchPlan,
@@ -529,7 +547,7 @@ class DocAgent:
                 if process.id == plan.process_id:
                     title = process.title
                     break
-            title = title or self._catalog_title(plan.process_id)
+            title = title or await self._catalog_title(plan.process_id)
             if title:
                 return AgentState(
                     current_topic=CurrentTopic(title=title, process_id=plan.process_id)
@@ -697,7 +715,7 @@ class DocAgent:
                     except Exception:  # noqa: BLE001 — закрытие генератора не должно менять исход ошибки
                         log.debug("Ошибка закрытия потокового генератора ответа", exc_info=True)
 
-        new_state = self._state_after_success(
+        new_state = await self._state_after_success(
             prev_state, plan, execution, selected, fallback_topic
         )
         if final_response is None:

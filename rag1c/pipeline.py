@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import shutil
+import tempfile
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from rag1c.chunking import chunk_step
 from rag1c.config import PROJECT_ROOT, Settings
 from rag1c.embeddings import Embedder, get_embedder
-from rag1c.extract import ExtractionError, extract_process
+from rag1c.extract import ExtractionError, extract_process, slugify
 from rag1c.store import ChunkPayload, ImagePayload, KnowledgeStore, StepPayload
 
 log = logging.getLogger(__name__)
@@ -52,6 +55,46 @@ def _image_rel_path(settings: Settings, slug: str, filename: str) -> tuple[Path,
     return abs_path, rel
 
 
+def _assign_slugs(files: list[Path], docs_root: Path) -> dict[Path, str]:
+    """Уникальные slug папок изображений: при совпадении имён добавляем хэш пути."""
+    items: list[tuple[Path, str, str]] = []
+    counts: dict[str, int] = {}
+    for path in files:
+        rel_name = path.relative_to(docs_root).as_posix()
+        slug = slugify(path.stem)
+        counts[slug] = counts.get(slug, 0) + 1
+        items.append((path, slug, rel_name))
+    taken: set[str] = set()
+    assigned: dict[Path, str] = {}
+    for path, slug, rel_name in items:
+        candidate = slug
+        if counts[slug] > 1:
+            digest = hashlib.sha1(rel_name.encode("utf-8")).hexdigest()[:8]
+            candidate = f"{slug}-{digest}"
+        while candidate in taken:
+            candidate = f"{candidate}-x"
+        taken.add(candidate)
+        assigned[path] = candidate
+    return assigned
+
+
+def _publish_images(staging: Path, target: Path) -> None:
+    """Заменить папку изображений после успешного сохранения в БД (с откатом при сбое)."""
+    backup = target.with_name(f".{target.name}.backup-{uuid.uuid4().hex}")
+    moved = False
+    if target.exists():
+        target.rename(backup)
+        moved = True
+    try:
+        staging.rename(target)
+    except Exception:
+        if moved and backup.exists() and not target.exists():
+            backup.rename(target)
+        raise
+    if moved and backup.exists():
+        shutil.rmtree(backup, ignore_errors=True)
+
+
 def _check_embedding_model(store: KnowledgeStore, embedder: Embedder, settings: Settings,
                            force_all: bool) -> None:
     meta = store.get_embedding_meta()
@@ -86,6 +129,7 @@ def index_documents(
     docs_root = Path(settings.docs_dir)
     images_root = Path(settings.images_dir)
     images_root.mkdir(parents=True, exist_ok=True)
+    slugs = _assign_slugs(files, docs_root)
 
     with KnowledgeStore(settings) as store:
         store.apply_migrations()
@@ -109,74 +153,80 @@ def index_documents(
                 log.info("Без изменений (hash %s), пропуск: %s", process.content_hash, rel_name)
                 continue
 
-            # картинки: старая папка документа удаляется, файлы сохраняются в исходном порядке
-            slug = process.slug
+            # Картинки сначала пишем в staging-папку и подменяем рабочую только после
+            # успешного сохранения процесса в БД — старые изображения не теряются при сбое.
+            slug = slugs.get(path) or process.slug
             doc_images_dir = images_root / slug
-            if doc_images_dir.exists():
-                shutil.rmtree(doc_images_dir)
-            doc_images_dir.mkdir(parents=True, exist_ok=True)
+            staging_dir: Path | None = Path(
+                tempfile.mkdtemp(prefix=f".{slug}-", dir=images_root)
+            )
+            try:
+                step_payloads: list[StepPayload] = []
+                chunk_texts: list[str] = []
+                chunk_owner: list[tuple[int, int]] = []
 
-            step_payloads: list[StepPayload] = []
-            chunk_texts: list[str] = []
-            chunk_owner: list[tuple[int, int]] = []
+                for step in process.steps:
+                    for warn in step.warnings:
+                        log.warning("%s / шаг %d: %s", rel_name, step.order_number, warn)
 
-            for step in process.steps:
-                for warn in step.warnings:
-                    log.warning("%s / шаг %d: %s", rel_name, step.order_number, warn)
+                    images: list[ImagePayload] = []
+                    for img in step.images:
+                        filename = f"step_{step.order_number:02d}_{img.order_number}.{img.ext}"
+                        _, rel_path = _image_rel_path(settings, slug, filename)
+                        (staging_dir / filename).write_bytes(img.blob)
+                        images.append(
+                            ImagePayload(
+                                order_number=img.order_number,
+                                image_path=rel_path,
+                                description=img.description,
+                                caption=img.caption,
+                                highlights=img.highlights,
+                            )
+                        )
 
-                images: list[ImagePayload] = []
-                for img in step.images:
-                    filename = f"step_{step.order_number:02d}_{img.order_number}.{img.ext}"
-                    abs_path, rel_path = _image_rel_path(settings, slug, filename)
-                    abs_path.write_bytes(img.blob)
-                    images.append(
-                        ImagePayload(
-                            order_number=img.order_number,
-                            image_path=rel_path,
-                            description=img.description,
-                            caption=img.caption,
-                            highlights=img.highlights,
+                    drafts = chunk_step(process.title, step, embedder, settings)
+                    step_index = len(step_payloads)
+                    for d in drafts:
+                        chunk_texts.append(d.content)
+                        chunk_owner.append((step_index, d.order_number))
+
+                    step_payloads.append(
+                        StepPayload(
+                            order_number=step.order_number,
+                            title=step.title,
+                            short_description=step.short_description,
+                            content=step.content,
+                            chunks=[],  # заполняется после эмбеддингов
+                            images=images,
+                            warnings=list(step.warnings),
                         )
                     )
-
-                drafts = chunk_step(process.title, step, embedder, settings)
-                step_index = len(step_payloads)
-                for d in drafts:
-                    chunk_texts.append(d.content)
-                    chunk_owner.append((step_index, d.order_number))
-
-                step_payloads.append(
-                    StepPayload(
-                        order_number=step.order_number,
-                        title=step.title,
-                        short_description=step.short_description,
-                        content=step.content,
-                        chunks=[],  # заполняется после эмбеддингов
-                        images=images,
-                        warnings=list(step.warnings),
+                    log.info(
+                        "  Шаг %d «%s»: действий=%d, данных=%d, изображений=%d, чанков=%d",
+                        step.order_number, step.title, len(step.actions), len(step.data),
+                        len(images), len(drafts),
                     )
-                )
-                log.info(
-                    "  Шаг %d «%s»: действий=%d, данных=%d, изображений=%d, чанков=%d",
-                    step.order_number, step.title, len(step.actions), len(step.data),
-                    len(images), len(drafts),
-                )
 
-            log.info("Эмбеддинги: чанков=%d, процесс=1 (модель %s)", len(chunk_texts), embedder.model_name)
-            chunk_vectors = embedder.embed_documents(chunk_texts)
-            process_vector = embedder.embed_documents(
-                [_process_text(process.title, process.description)]
-            )[0]
+                log.info("Эмбеддинги: чанков=%d, процесс=1 (модель %s)", len(chunk_texts), embedder.model_name)
+                chunk_vectors = embedder.embed_documents(chunk_texts)
+                process_vector = embedder.embed_documents(
+                    [_process_text(process.title, process.description)]
+                )[0]
 
-            by_step: dict[int, list[ChunkPayload]] = {}
-            for text, vec, (step_index, order_number) in zip(chunk_texts, chunk_vectors, chunk_owner):
-                by_step.setdefault(step_index, []).append(
-                    ChunkPayload(order_number=order_number, content=text, embedding=vec)
-                )
-            for idx, payload in enumerate(step_payloads):
-                payload.chunks = by_step.get(idx, [])
+                by_step: dict[int, list[ChunkPayload]] = {}
+                for text, vec, (step_index, order_number) in zip(chunk_texts, chunk_vectors, chunk_owner):
+                    by_step.setdefault(step_index, []).append(
+                        ChunkPayload(order_number=order_number, content=text, embedding=vec)
+                    )
+                for idx, payload in enumerate(step_payloads):
+                    payload.chunks = by_step.get(idx, [])
 
-            counts = store.save_process(process, process_vector, step_payloads)
+                counts = store.save_process(process, process_vector, step_payloads)
+                _publish_images(staging_dir, doc_images_dir)
+                staging_dir = None
+            finally:
+                if staging_dir is not None and staging_dir.exists():
+                    shutil.rmtree(staging_dir, ignore_errors=True)
             stats.processed += 1
             stats.processes += counts["processes"]
             stats.steps += counts["steps"]
