@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import psycopg
 from pgvector.psycopg import register_vector
 
 from rag1c.config import Settings
+from rag1c.db import get_database_pool
 from rag1c.extract import ExtractedProcess
 
 log = logging.getLogger(__name__)
@@ -44,26 +46,36 @@ class StepPayload:
 
 
 class KnowledgeStore:
-    def __init__(self, settings: Settings) -> None:
+    """Хранилище знаний; на время жизни объекта арендует соединение из общего пула."""
+
+    def __init__(self, settings: Settings, *, pool=None) -> None:
         self._settings = settings
-        self._conn = psycopg.connect(**settings.conninfo_kwargs, autocommit=True)
+        self._pool = pool or get_database_pool(settings)
+        self._conn_ctx = None
+        self._conn = None
         try:
-            self._conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
-            register_vector(self._conn)
+            self._conn_ctx = self._pool.connection()
+            self._conn = self._conn_ctx.__enter__()
         except Exception:
-            # подключение уже открыто — закрываем, чтобы не течь соединениями при ошибке настройки
-            self._conn.close()
+            if self._conn_ctx is not None:
+                self._conn_ctx.__exit__(*sys.exc_info())
             raise
 
     def close(self) -> None:
-        self._conn.close()
-        log.debug("Соединение с БД закрыто")
+        ctx, self._conn_ctx = self._conn_ctx, None
+        self._conn = None
+        if ctx is not None:
+            ctx.__exit__(None, None, None)
+            log.debug("Соединение с БД возвращено в пул")
 
     def __enter__(self) -> "KnowledgeStore":
         return self
 
     def __exit__(self, *exc_info: object) -> None:
-        self.close()
+        ctx, self._conn_ctx = self._conn_ctx, None
+        self._conn = None
+        if ctx is not None:
+            ctx.__exit__(*exc_info)
 
     # ---------- схема ----------
 

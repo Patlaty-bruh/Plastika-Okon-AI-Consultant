@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     postgres_statement_timeout_ms: int = Field(
         10000, validation_alias=AliasChoices("DB_STATEMENT_TIMEOUT_MS", "POSTGRES_STATEMENT_TIMEOUT_MS")
     )
+    # Пул соединений PostgreSQL (общий на процесс агента).
+    db_pool_min_size: int = 1
+    db_pool_max_size: int = 10
+    db_wait_seconds: float = 60.0
 
     # Кэш списка процессов в памяти процесса (сек); 0 — без кэша.
     catalog_ttl_seconds: float = 300.0
@@ -44,6 +48,8 @@ class Settings(BaseSettings):
     embedding_device: str | None = None
     embedding_dtype: str = "float32"
     embedding_batch_size: int = 8
+    # Максимум одновременных вызовов model.encode (защита модели от параллельных вызовов).
+    embedding_max_concurrency: int = 1
     query_instruction: str = QUERY_INSTRUCTION
     # Небольшой LRU-кэш embeddings запросов: один и тот же текст (FAQ → fallback в Agent)
     # не эмбеддится повторно; 0 — кэш выключен.

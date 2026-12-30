@@ -63,9 +63,19 @@ class BackendSettings(BaseSettings):
         validation_alias=AliasChoices("IMAGES_PATH", "IMAGES_DIR"),
     )
 
-    # --- Очередь сообщений ---
+    # --- Очередь сообщений и диспетчер ---
     queue_maxsize: int = 100
     history_limit: int = 20
+    # Максимум чатов, обрабатываемых одновременно (в каждом чате сообщения строго по очереди)
+    max_concurrent_chats: int = 4
+    # In-memory дедупликация update_id (ограниченный размер + TTL)
+    update_dedup_maxsize: int = 10000
+    update_dedup_ttl_seconds: float = 3600.0
+    # Сколько ждать завершения активных обработчиков при остановке
+    shutdown_grace_seconds: float = 10.0
+    # Пул соединений PostgreSQL (один на процесс Backend)
+    db_pool_min_size: int = 1
+    db_pool_max_size: int = 10
 
     # --- Административный API (его использует Backend админ-панели) ---
     # Ключ передаётся в заголовке X-API-Key; пусто — админ-API выключен

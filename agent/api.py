@@ -38,6 +38,7 @@ from agent.schemas import (
     TextBlock,
 )
 from rag1c.config import Settings
+from rag1c.db import close_database_pool, open_database_pool
 from rag1c.retrieval import RetrievalError
 from rag1c.store import KnowledgeStore
 
@@ -119,6 +120,7 @@ def build_app(
         app_settings = settings or Settings()
         setup_logging(app_settings.log_level)
         app_router = router
+        owns_agent = agent is None
         if agent is None:
             await asyncio.to_thread(_prepare, app_settings)
             app.state.agent = DocAgent(app_settings)
@@ -133,6 +135,8 @@ def build_app(
         try:
             yield
         finally:
+            if owns_agent:
+                await asyncio.to_thread(close_database_pool)
             tracing.flush_tracing()
 
     app = FastAPI(title="RAG-агент по документации 1С:ERP", lifespan=lifespan)
@@ -442,8 +446,9 @@ def build_app(
 
 
 def _prepare(settings: Settings) -> None:
-    """Дождаться БД и прогреть модель эмбеддингов до старта приёма запросов."""
+    """Дождаться БД, открыть пул соединений и прогреть модель эмбеддингов."""
     wait_for_database(settings)
+    open_database_pool(settings)
     warmup(settings)
 
 

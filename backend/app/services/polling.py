@@ -1,7 +1,8 @@
-"""Long Polling Telegram Bot API: получение обновлений → проверка → asyncio.Queue.
+"""Long Polling Telegram Bot API: получение обновлений → быстрый приём → обработка.
 
-Поток: getUpdates → фильтры (тип, разрешённый chat/user, дедуп update_id) → очередь
-MessageWorker → агент → отправка ответа. Агент внутри polling-цикла не вызывается.
+Поток: getUpdates → UpdateDispatcher.submit (dedup и ограниченная очередь) → per-chat
+worker → проверка доступа/дедуп БД → MessageWorker.handle_message → агент → ответ.
+Агент внутри polling-цикла не вызывается.
 """
 
 from __future__ import annotations
@@ -56,7 +57,11 @@ class TelegramPoller:
         self._admin_store = admin_store
         self.offset: int | None = None
         self._task: asyncio.Task | None = None
-        self._update_lock = asyncio.Lock()
+        self._submit_update: Any = None
+
+    def set_submit(self, submit_update: Any) -> None:
+        """Назначить быстрый приёмник обновлений (обычно UpdateDispatcher.submit)."""
+        self._submit_update = submit_update
 
     def start(self) -> None:
         if self._task is None:
@@ -90,13 +95,25 @@ class TelegramPoller:
             if not isinstance(updates, list):
                 continue
             for update in updates:
+                update_id = update.get("update_id") if isinstance(update, dict) else None
                 try:
-                    await self._handle_update(update)
+                    if self._submit_update is not None:
+                        result = await self._submit_update(update)
+                        status = getattr(result, "status", None)
+                        if status != "accepted":
+                            log.info(
+                                "Long polling: update_id=%s не принят (%s)",
+                                update_id, status,
+                            )
+                            if status == "overflow" and isinstance(update_id, int):
+                                # offset всё равно уйдёт вперёд, поэтому помечаем update в журнале
+                                await asyncio.to_thread(self._store.register_update, update_id)
+                    else:
+                        await self.process_update(update)
                 except asyncio.CancelledError:
                     raise
                 except Exception:  # noqa: BLE001 — ошибка одного обновления не останавливает polling
                     log.exception("Long polling: ошибка обработки обновления")
-                update_id = update.get("update_id") if isinstance(update, dict) else None
                 if isinstance(update_id, int):
                     # следующий getUpdates с этим offset подтвердит полученные обновления Telegram
                     self.offset = max(self.offset or 0, update_id + 1)
@@ -142,10 +159,34 @@ class TelegramPoller:
                 log.exception("Не удалось обновить пользователя %s", user_id)
         return user_name, username
 
+    async def process_update(self, update: dict[str, Any]) -> None:
+        """Обработать одно обновление Telegram (вызывается per-chat worker'ом диспетчера)."""
+        await self._handle_update(update)
+
+    async def process_envelope(self, envelope: Any) -> None:
+        """Обработчик UpdateDispatcher: взять исходный payload из конверта."""
+        await self._handle_update(envelope.payload)
+
     async def handle_update(self, update: dict[str, Any]) -> None:
-        """Принять одно обновление Telegram (webhook или Long Polling) и поставить в очередь."""
-        async with self._update_lock:
-            await self._handle_update(update)
+        """Совместимый прямой вызов без диспетчера (используется тестами/утилитами)."""
+        await self._handle_update(update)
+
+    async def _process_incoming(
+        self,
+        record: RequestRecord,
+        item: IncomingMessage,
+        start_mono: float,
+        received_at: Any,
+    ) -> None:
+        """Добавить stage backend и выполнить обработку сообщения в текущем worker'е."""
+        record.stages.append(
+            make_stage(
+                "backend", "Проверка доступа · request_id создан",
+                time.monotonic() - start_mono,
+                started_at=received_at, finished_at=utcnow(),
+            )
+        )
+        await self._worker.handle_message(item)
 
     async def _handle_update(self, update: dict[str, Any]) -> None:
         update_id = update.get("update_id")
@@ -200,7 +241,8 @@ class TelegramPoller:
                        started_at=received_at, finished_at=utcnow())
         )
         record.queued_at = utcnow()
-        queued = self._worker.enqueue(
+        await self._process_incoming(
+            record,
             IncomingMessage(
                 update_id=update_id,
                 chat_id=chat_id,
@@ -209,16 +251,10 @@ class TelegramPoller:
                 record=record,
                 queued_mono=time.monotonic(),
                 chat_type=chat_type,
-            )
+            ),
+            start_mono,
+            received_at,
         )
-        if queued:
-            record.stages.append(
-                make_stage("backend", "Проверка доступа · request_id создан",
-                           time.monotonic() - start_mono, started_at=received_at,
-                           finished_at=utcnow())
-            )
-        else:
-            await self._handle_overflow(update_id, record, received_at)
 
     async def _handle_overflow(
         self, update_id: int | None, record: RequestRecord, received_at: Any
@@ -429,7 +465,8 @@ class TelegramPoller:
                        started_at=received_at, finished_at=utcnow())
         )
         record.queued_at = utcnow()
-        queued = self._worker.enqueue(
+        await self._process_incoming(
+            record,
             IncomingMessage(
                 update_id=update_id,
                 chat_id=chat_id,
@@ -442,16 +479,10 @@ class TelegramPoller:
                 selected_step=selected_step.model_dump() if selected_step is not None else None,
                 clarification_context=clarification_context,
                 from_callback=selected is not None,
-            )
+            ),
+            start_mono,
+            received_at,
         )
-        if queued:
-            record.stages.append(
-                make_stage("backend", "Проверка доступа · request_id создан",
-                           time.monotonic() - start_mono, started_at=received_at,
-                           finished_at=utcnow())
-            )
-        else:
-            await self._handle_overflow(update_id, record, received_at)
 
     async def _handle_clarification_page(
         self,
@@ -602,7 +633,8 @@ class TelegramPoller:
             )
         )
         record.queued_at = utcnow()
-        queued = self._worker.enqueue(
+        await self._process_incoming(
+            record,
             IncomingMessage(
                 update_id=update_id,
                 chat_id=chat_id,
@@ -616,18 +648,10 @@ class TelegramPoller:
                 faq_step=faq_step,
                 callback_message_id=callback_message_id,
                 from_callback=faq_step is None,
-            )
+            ),
+            start_mono,
+            received_at,
         )
-        if queued:
-            record.stages.append(
-                make_stage(
-                    "backend", "Проверка доступа · request_id создан",
-                    time.monotonic() - start_mono,
-                    started_at=received_at, finished_at=utcnow(),
-                )
-            )
-        else:
-            await self._handle_overflow(update_id, record, received_at)
 
     async def _reply(self, chat_id: int, text: str) -> None:
         try:

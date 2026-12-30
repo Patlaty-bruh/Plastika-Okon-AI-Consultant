@@ -19,7 +19,11 @@ class Embedder:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._model = None
+        self._model_lock = threading.Lock()
         self.model_name = settings.embedding_model
+        self._encode_slots = threading.BoundedSemaphore(
+            max(1, int(settings.embedding_max_concurrency))
+        )
         self._query_cache: OrderedDict[str, np.ndarray] = OrderedDict()
         self._query_cache_limit = max(0, int(settings.embedding_query_cache_size))
         self._query_cache_lock = threading.Lock()
@@ -42,21 +46,24 @@ class Embedder:
     @property
     def model(self):
         if self._model is None:
-            import torch
-            from sentence_transformers import SentenceTransformer
+            with self._model_lock:
+                if self._model is None:
+                    import torch
+                    from sentence_transformers import SentenceTransformer
 
-            dtype = getattr(torch, self._settings.embedding_dtype, torch.float32)
-            log.info("Загрузка модели эмбеддингов %s (dtype=%s)", self.model_name, dtype)
-            kwargs: dict[str, object] = {"model_kwargs": {"dtype": dtype}}
-            if self._settings.embedding_device:
-                kwargs["device"] = self._settings.embedding_device
-            self._model = SentenceTransformer(self.model_name, **kwargs)
-            dim = self._model.get_sentence_embedding_dimension()
-            if dim != self._settings.embedding_dim:
-                raise RuntimeError(
-                    f"Размерность модели {self.model_name} = {dim}, "
-                    f"а по настройкам ожидается {self._settings.embedding_dim}"
-                )
+                    dtype = getattr(torch, self._settings.embedding_dtype, torch.float32)
+                    log.info("Загрузка модели эмбеддингов %s (dtype=%s)", self.model_name, dtype)
+                    kwargs: dict[str, object] = {"model_kwargs": {"dtype": dtype}}
+                    if self._settings.embedding_device:
+                        kwargs["device"] = self._settings.embedding_device
+                    model = SentenceTransformer(self.model_name, **kwargs)
+                    dim = model.get_sentence_embedding_dimension()
+                    if dim != self._settings.embedding_dim:
+                        raise RuntimeError(
+                            f"Размерность модели {self.model_name} = {dim}, "
+                            f"а по настройкам ожидается {self._settings.embedding_dim}"
+                        )
+                    self._model = model
         return self._model
 
     @property
@@ -65,16 +72,29 @@ class Embedder:
 
     # ---------- кодирование ----------
 
+    def _encode(self, texts: list[str], *, query: bool) -> np.ndarray:
+        """Единственная точка вызова model.encode: глобальный лимит параллельности."""
+        with self._encode_slots:
+            model = self.model
+            if query:
+                vecs = model.encode(
+                    texts,
+                    normalize_embeddings=True,
+                    show_progress_bar=False,
+                )
+            else:
+                vecs = model.encode(
+                    texts,
+                    batch_size=self._settings.embedding_batch_size,
+                    normalize_embeddings=True,
+                    show_progress_bar=False,
+                )
+        return np.asarray(vecs, dtype=np.float32)
+
     def embed_documents(self, texts: list[str]) -> np.ndarray:
         if not texts:
             return np.zeros((0, self.dimension), dtype=np.float32)
-        vecs = self.model.encode(
-            texts,
-            batch_size=self._settings.embedding_batch_size,
-            normalize_embeddings=True,
-            show_progress_bar=False,
-        )
-        return np.asarray(vecs, dtype=np.float32)
+        return self._encode(texts, query=False)
 
     def embed_query(self, text: str) -> np.ndarray:
         return self.embed_queries([text])[0]
@@ -121,12 +141,7 @@ class Embedder:
         computed: dict[str, np.ndarray] = {}
         if missing:
             prefixed = [self._settings.query_instruction + text for text in missing]
-            vecs = self.model.encode(
-                prefixed,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-            )
-            arr = np.asarray(vecs, dtype=np.float32)
+            arr = self._encode(prefixed, query=True)
             for text, vector in zip(missing, arr):
                 computed[text] = vector
             self._cache_put([(text, computed[text]) for text in missing])
@@ -145,6 +160,7 @@ class Embedder:
 
 _EMBEDDER: Embedder | None = None
 _EMBEDDER_KEY: tuple[str, str, str] | None = None
+_EMBEDDER_LOCK = threading.Lock()
 
 
 def get_embedder(settings: Settings) -> Embedder:
@@ -155,11 +171,12 @@ def get_embedder(settings: Settings) -> Embedder:
     """
     global _EMBEDDER, _EMBEDDER_KEY
     key = (settings.embedding_model, settings.embedding_device or "", settings.embedding_dtype)
-    if _EMBEDDER is None or _EMBEDDER_KEY != key:
-        _EMBEDDER = None  # освободить прежнюю модель до загрузки новой
-        _EMBEDDER = Embedder(settings)
-        _EMBEDDER_KEY = key
-    return _EMBEDDER
+    with _EMBEDDER_LOCK:
+        if _EMBEDDER is None or _EMBEDDER_KEY != key:
+            _EMBEDDER = None  # освободить прежнюю модель до загрузки новой
+            _EMBEDDER = Embedder(settings)
+            _EMBEDDER_KEY = key
+        return _EMBEDDER
 
 
 def warmup_embeddings(settings: Settings | None = None) -> Embedder:

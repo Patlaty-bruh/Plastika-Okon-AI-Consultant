@@ -47,6 +47,9 @@ from agent.schemas import (  # noqa: E402
 from backend.app.config import BackendSettings  # noqa: E402
 from backend.app.main import create_app  # noqa: E402
 from backend.app.services.agent_client import AgentClient, AgentClientError  # noqa: E402
+from backend.app.services.dispatcher import (  # noqa: E402
+    SUBMIT_ACCEPTED, SUBMIT_OVERFLOW, UpdateDeduper, UpdateDispatcher,
+)
 from backend.app.services.polling import UNSUPPORTED_REPLY  # noqa: E402
 from backend.app.services.telegram import TelegramError  # noqa: E402
 from backend.app.services.worker import (  # noqa: E402
@@ -1989,6 +1992,148 @@ def llm_step_buttons_are_paginated_with_arrows() -> None:
             "process_id": 4, "order_number": 12, "title": "Шаг 12. Действие 12",
         }, agent.extra_calls[1]
         assert store.clarifications[cid]["status"] == "consumed"
+
+
+
+
+@test
+def dispatcher_deduper_has_bounded_size_and_ttl() -> None:
+    now = [0.0]
+    dedup = UpdateDeduper(maxsize=2, ttl_seconds=10.0, clock=lambda: now[0])
+    dedup.add(1)
+    now[0] = 1.0
+    dedup.add(2)
+    assert dedup.has(1)
+    dedup.add(3)
+    assert not dedup.has(1), "самый старый update_id должен вытесняться"
+    assert dedup.has(2) and dedup.has(3)
+    now[0] = 20.0
+    assert not dedup.has(2), "запись должна истекать по TTL"
+    assert len(dedup) == 0
+
+
+@test
+def webhook_returns_503_on_overflow_and_retries_same_update() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        settings = _settings(
+            Path(tmp),
+            telegram_webhook_secret="test-webhook-secret",
+            telegram_polling_enabled=False,
+            queue_maxsize=1,
+            max_concurrent_chats=1,
+            shutdown_grace_seconds=1.0,
+        )
+        agent, telegram, store = FakeAgent(delay=0.2), FakeTelegram(), FakeStore()
+        app = _run_polling(settings, telegram, store, agent)
+        headers = {"X-Telegram-Bot-Api-Secret-Token": "test-webhook-secret"}
+        with TestClient(app) as client:
+            r1 = client.post("/webhook", headers=headers, json=_update(1, "первый"))
+            assert r1.status_code == 200, r1.text
+            _wait_until(lambda: len(agent.started) >= 1)
+            r2 = client.post("/webhook", headers=headers, json=_update(2, "второй"))
+            assert r2.status_code == 200, r2.text
+            r3 = client.post("/webhook", headers=headers, json=_update(3, "третий"))
+            assert r3.status_code == 503, r3.text
+            assert r3.headers.get("retry-after") == "1", r3.headers
+            _wait_until(lambda: len(telegram.sent) >= 2)
+            # update_id=3 не был помечен как принятый, поэтому повтор после освобождения очереди проходит
+            retry = client.post("/webhook", headers=headers, json=_update(3, "третий"))
+            assert retry.status_code == 200, retry.text
+            _wait_until(lambda: len(telegram.sent) >= 3)
+        assert [c[0] for c in agent.calls] == ["первый", "второй", "третий"], agent.calls
+
+
+@test
+def dispatcher_runs_different_chats_in_parallel_up_to_limit() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        settings = _settings(
+            Path(tmp),
+            allowed_chat_id="42 43",
+            telegram_webhook_secret="test-webhook-secret",
+            telegram_polling_enabled=False,
+            queue_maxsize=10,
+            max_concurrent_chats=2,
+            shutdown_grace_seconds=2.0,
+        )
+        agent, telegram = FakeAgent(delay=0.25), FakeTelegram()
+        app = _run_polling(settings, telegram, FakeStore(), agent)
+        headers = {"X-Telegram-Bot-Api-Secret-Token": "test-webhook-secret"}
+        with TestClient(app) as client:
+            r1 = client.post("/webhook", headers=headers,
+                             json=_update(1, "от 42", chat_id=42, user_id=42))
+            r2 = client.post("/webhook", headers=headers,
+                             json=_update(2, "от 43", chat_id=43, user_id=43))
+            assert r1.status_code == 200 and r2.status_code == 200
+            _wait_until(lambda: len(telegram.sent) >= 2)
+        assert len(agent.calls) == 2, agent.calls
+        assert max(agent.started) < min(agent.finished), (
+            f"разные чаты должны обрабатываться параллельно: "
+            f"started={agent.started}, finished={agent.finished}"
+        )
+
+
+@test
+def dispatcher_limit_one_keeps_different_chats_sequential() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        settings = _settings(
+            Path(tmp),
+            allowed_chat_id="42 43",
+            telegram_webhook_secret="test-webhook-secret",
+            telegram_polling_enabled=False,
+            queue_maxsize=10,
+            max_concurrent_chats=1,
+            shutdown_grace_seconds=2.0,
+        )
+        agent, telegram = FakeAgent(delay=0.15), FakeTelegram()
+        app = _run_polling(settings, telegram, FakeStore(), agent)
+        headers = {"X-Telegram-Bot-Api-Secret-Token": "test-webhook-secret"}
+        with TestClient(app) as client:
+            for update in (
+                _update(1, "от 42", chat_id=42, user_id=42),
+                _update(2, "от 43", chat_id=43, user_id=43),
+            ):
+                assert client.post("/webhook", headers=headers, json=update).status_code == 200
+            _wait_until(lambda: len(telegram.sent) >= 2)
+        assert len(agent.calls) == 2, agent.calls
+        assert not (max(agent.started) < min(agent.finished)), (
+            f"при лимите 1 чаты не должны накладываться: "
+            f"started={agent.started}, finished={agent.finished}"
+        )
+
+
+@test
+def dispatcher_cancels_long_handler_after_grace_period() -> None:
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = _settings(
+                Path(tmp),
+                shutdown_grace_seconds=0.05,
+                max_concurrent_chats=1,
+            )
+            started = asyncio.Event()
+            cancelled = asyncio.Event()
+
+            async def handler(envelope) -> None:
+                started.set()
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+
+            dispatcher = UpdateDispatcher(settings, handler)
+            dispatcher.start()
+            result = await dispatcher.submit(_update(1, "долгий запрос"))
+            assert result.status == SUBMIT_ACCEPTED, result
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            began = time.monotonic()
+            await dispatcher.stop(grace_seconds=0.05)
+            elapsed = time.monotonic() - began
+            assert cancelled.is_set(), "долгий handler должен быть отменён после grace-периода"
+            assert elapsed < 1.0, f"stop не должен зависать: {elapsed:.2f}s"
+            assert dispatcher.busy == 0
+
+    asyncio.run(scenario())
 
 
 def main() -> int:

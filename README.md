@@ -20,10 +20,10 @@ agent/router.py         быстрый слой до Agent: валидатор, 
 agent/faq.py            FAQ верхнего уровня (целей/процессов), поиск и сборка вложений
 agent/api.py            HTTP API агента: POST /process, POST /process/stream, GET /health
 agent/Dockerfile        образ сервиса agent
-backend/                Telegram-шлюз (FastAPI): Long Polling → очередь → агент → ответы и вложения
+backend/                Telegram-шлюз (FastAPI): Webhook/Long Polling → диспетчер чатов → агент → ответы и вложения
 backend/app/config.py   настройки backend'а (Telegram, AGENT_URL, БД, пути базы знаний)
 backend/app/database/    история и state диалогов в PostgreSQL (telegram_*)
-backend/app/services/    клиенты Telegram и агента, long polling, проверка вложений, очередь сообщений
+backend/app/services/    клиенты Telegram и агента, long polling, диспетчер и очередь, проверка вложений
 backend/app/api/         HTTP-эндпоинты (health)
 backend/app/cli.py       Telegram CLI (get-me, set-webhook, delete-webhook, webhook-info, send-test)
 backend/Dockerfile      образ сервиса backend
@@ -298,8 +298,15 @@ docker compose up -d --build
   или `OPIK_ENABLED=false` — трассировка выключена).
 - `TELEGRAM_BOT_TOKEN` — токен бота от @BotFather.
 - `TELEGRAM_POLLING_ENABLED=true` — получать сообщения через Long Polling (backend сам вызывает `getUpdates`);
-  `false` — polling не запускается (удобно при локальном запуске второго
-  экземпляра: два поллера одного бота мешают друг другу). `TELEGRAM_POLL_TIMEOUT_SECONDS=25` — таймаут запроса `getUpdates`.
+  `false` — polling не запускается (режим webhook или локальный запуск второго экземпляра: два поллера одного бота мешают друг другу).
+  `TELEGRAM_POLL_TIMEOUT_SECONDS=25` — таймаут запроса `getUpdates`.
+- `QUEUE_MAXSIZE=100`, `MAX_CONCURRENT_CHATS=4`, `UPDATE_DEDUP_MAXSIZE=10000`, `UPDATE_DEDUP_TTL_SECONDS=3600`,
+  `SHUTDOWN_GRACE_SECONDS=10` — ограниченная очередь обновлений, число одновременно обрабатываемых чатов,
+  in-memory дедупликация `update_id` и время ожидания обработчиков при остановке.
+- `DB_POOL_MIN_SIZE=1`, `DB_POOL_MAX_SIZE=10`, `DB_WAIT_SECONDS=60` — пул подключений PostgreSQL (отдельный на процесс
+  Agent и Backend; соединения арендуются через контекстный менеджер и возвращаются в пул).
+- `EMBEDDING_MAX_CONCURRENCY=1`, `LLM_ANALYZER_MAX_CONCURRENCY=4`, `LLM_ANSWER_MAX_CONCURRENCY=4` — лимиты
+  одновременных вызовов модели эмбеддингов (общий на процесс) и вызовов LLM №1/№2 внутри агента.
 - `ALLOWED_CHAT_ID` — chat_id разрешённых пользователей (можно несколько через запятую);
   сообщения от остальных игнорируются (проверяется и chat_id, и user_id).
 - `AGENT_URL=http://agent:8000` — адрес агента во внутренней сети (локальный запуск — `http://127.0.0.1:8001`).
@@ -379,9 +386,15 @@ docker compose exec backend python -m backend.app.cli webhook-info
 В ответе должны быть нужный `url`, `pending_update_count` и отсутствовать
 `last_error_message`. Входящие запросы Telegram проверяют заголовок
 `X-Telegram-Bot-Api-Secret-Token` (без него/с неверным — `403`); в лог пишется только
-`update_id`, без текста сообщения и секретов. Принятое обновление передаётся в
-`TelegramPoller.handle_update` и дальше в ту же очередь `MessageWorker` → RAG-агент,
-что и при Long Polling (доступ, dedup по `update_id`, ответы и вложения работают одинаково).
+`update_id`, без текста сообщения и секретов.
+
+Webhook-обработчик не ждёт агента и не ходит в БД/Telegram API: он извлекает `update_id` и `chat_id`,
+проверяет дубликат в ограниченном in-memory кэше (размер и TTL настраиваются), кладёт update в
+ограниченную очередь и сразу возвращает `200`. Если очередь переполнена — `503` с `Retry-After: 1`,
+при этом `update_id` не помечается принятым, поэтому Telegram повторит доставку; дубликат уже принятого
+update получает `200` без повторной обработки. Дальше `TelegramPoller.process_envelope()` выполняет
+проверку доступа, работу с БД, `callback_query` и вызов агента уже в обработчике чата — так же, как при
+Long Polling. Долгая обработка одного чата не задерживает HTTP-ответ Telegram и не блокирует другие чаты.
 
 После перезапуска ngrok адрес меняется — повторите `set-webhook` с новым адресом
 (`setWebhook` перезапишет URL; `drop_pending_updates=false` сохранит ожидающие обновления).
@@ -404,31 +417,48 @@ set AGENT_URL=http://127.0.0.1:8001
 
 ### Как обрабатывается сообщение
 
-1. Фоновая задача Long Polling (`backend/app/services/polling.py`) вызывает `getUpdates` с
-   `timeout=TELEGRAM_POLL_TIMEOUT_SECONDS` и `allowed_updates=["message"]`. Следующий запрос
-   передаёт `offset = последний update_id + 1` — так Telegram подтверждает доставку.
-2. Для каждого обновления: проверка, что есть `message` и `chat.id`; разрешён ли chat_id/user_id
-   (`ALLOWED_CHAT_ID`); отсечка повторного `update_id` (таблица `telegram_updates`); текст
-   кладётся в `asyncio.Queue` (maxsize 100). Неподдерживаемый тип (фото, стикер и т. п.) —
-   короткий ответ «Поддерживаются только текстовые сообщения», polling при этом не прерывается.
-   Ошибка `getUpdates` (сеть, Telegram) — лог, пауза и повторный запрос.
-3. Один фоновый consumer (`MessageWorker`) обрабатывает сообщения строго по очереди
-   (`queue.task_done()`, ошибка одного сообщения не останавливает обработку).
-4. Backend загружает из БД последние 20 сообщений (`telegram_messages`) и state (`telegram_chats`),
-   вызывает агента `POST /process` и валидирует ответ pydantic-моделью `AgentResult`.
-5. История и state сохраняются до отправки вложений; текст → `sendMessage`, вложения → `sendPhoto`
-   (изображения) / `sendDocument` (docx/pdf) по очереди; ошибка одного вложения логируется,
-   остальные всё равно отправляются.
-6. Вложения агента дополнительно проверяются: абсолютный путь, существующий файл, внутри
-   `KNOWLEDGE_BASE_PATH` или `IMAGES_PATH`, допустимое расширение — иначе отклоняется с предупреждением в лог.
+1. Обновления поступают двумя путями: `POST /webhook` (проверка секрета → разбор JSON)
+   или Long Polling (`TelegramPoller._run`, `getUpdates` с `timeout=TELEGRAM_POLL_TIMEOUT_SECONDS` и
+   `allowed_updates=["message", "callback_query"]`, `offset = последний update_id + 1`).
+2. Быстрый приём (`backend/app/services/dispatcher.py`): из update извлекаются `update_id`, `chat_id`,
+   тип и текст (без БД, Telegram API и агента); проверяется in-memory дубликат; update кладётся в
+   ограниченную `asyncio.Queue` (`QUEUE_MAXSIZE`, по умолчанию 100). При переполнении webhook отвечает
+   `503` + `Retry-After` и не помечает `update_id`; дубликат получает `200` без обработки.
+   При Long Polling переполнение регистрирует update в `telegram_updates` и логируется, polling не падает.
+3. Intake-задача диспетчера раскладывает update по mailbox'ам чатов; фиксированный пул из
+   `MAX_CONCURRENT_CHATS` (по умолчанию 4) воркеров обрабатывает разные `chat_id` параллельно, а
+   updates одного `chat_id` — строго в порядке поступления. Отдельная задача на каждое сообщение не создаётся.
+4. В обработчике чата (`TelegramPoller.process_envelope`): проверка разрешённого chat_id/user_id
+   (`ALLOWED_CHAT_ID` или `telegram_users`), запись `telegram_updates`, `callback_query` (`consume`
+   уточнения, снятие клавиатуры, `answerCallbackQuery`), затем `MessageWorker.handle_message`.
+5. Backend загружает из БД последние 20 сообщений (`telegram_messages`) и state (`telegram_chats`),
+   вызывает агента `POST /process` (или потоковый `/process/stream`) с `request_id` и валидирует
+   ответ pydantic-моделью `AgentResult`. `request_log` и `telegram_messages` пишутся через пул соединений.
+6. Текст → `sendMessage` (во время потока — неблокирующие черновики `sendMessageDraft`), вложения →
+   `sendPhoto` / `sendDocument`; ошибка одного вложения логируется, остальные всё равно отправляются.
+   Вложения агента проверяются: абсолютный путь, существующий файл, внутри `KNOWLEDGE_BASE_PATH` или
+   `IMAGES_PATH`, допустимое расширение — иначе отклоняется с предупреждением в лог.
 
-Поток: `Telegram → Long Polling → опрос/фильтры → asyncio.Queue → consumer → агент → отправка → пользователь`.
-Агент внутри polling-цикла не вызывается. Polling и consumer запускаются в `lifespan` FastAPI и
-корректно отменяются при остановке приложения.
+Поток: `Telegram → Webhook/Long Polling → быстрый приём/очередь → диспетчер по чатам → агент → отправка → пользователь`.
+Агент внутри HTTP-запроса webhook и polling-цикла не вызывается.
+
+Внутри агента: один общий `DocAgent` (без состояния между запросами), локальный `Qwen3-Embedding-0.6B`
+и его единый лимитер `EMBEDDING_MAX_CONCURRENCY=1` (сериализует `model.encode`, но поисковые фразы
+одного вопроса по-прежнему кодируются одним батчем в `retrieve_many`), а также семафоры LLM №1/№2
+(`LLM_ANALYZER_MAX_CONCURRENCY=4`, `LLM_ANSWER_MAX_CONCURRENCY=4`). Ошибка одного запроса не
+останавливает диспетчер и другие чаты.
+
+PostgreSQL-соединения берутся из общего пула процессов (`psycopg_pool`): у Backend — один пул для
+`DialogStore` и `AdminStore`, у Agent — один пул для `KnowledgeStore`/retrieval/FAQ. Соединение арендуется
+через контекстный менеджер (`with pool.connection() as conn:`) и возвращается в пул при выходе или ошибке.
+Пул открывается в `lifespan` и закрывается при остановке. При остановке приложения приём новых update
+прекращается, принятые задачи дожидаются завершения до `SHUTDOWN_GRACE_SECONDS`, затем отменяются;
+клиенты и пулы корректно закрываются.
 
 История и state живут в PostgreSQL (таблицы `telegram_messages`, `telegram_chats`, `telegram_updates`)
-и не теряются при перезапуске контейнеров; очередь — в памяти процесса (при перезапуске необработанные
-сообщения теряются, но повторный `update_id` не обработается дважды).
+и не теряются при перезапуске контейнеров; очередь и dedup — в памяти процесса (при перезапуске
+необработанные сообщения теряются, повторный `update_id` может быть обработан заново — это допустимо
+для in-memory dedup).
 
 ### Логи
 

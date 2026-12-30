@@ -29,6 +29,7 @@ from agent.faq import (  # noqa: E402
     build_step_question,
 )
 from rag1c.config import Settings  # noqa: E402
+from rag1c.db import close_database_pool  # noqa: E402
 from rag1c.embeddings import get_embedder, warmup_embeddings  # noqa: E402
 from rag1c.pipeline import index_documents  # noqa: E402
 from rag1c.retrieval import DEPTHS, retrieve  # noqa: E402
@@ -438,6 +439,9 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001
         logging.getLogger("main").error("Ошибка выполнения: %s", exc)
         return 2
+    finally:
+        # Команды CLI работают через общий пул Agent; закрываем его до выхода процесса.
+        close_database_pool()
 
 
 if __name__ == "__main__":

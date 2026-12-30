@@ -13,6 +13,11 @@ import asyncio
 import json
 import sys
 import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +43,7 @@ from agent.schemas import (  # noqa: E402
 )
 from agent.stream_parser import StreamingResponseParser  # noqa: E402
 from rag1c.config import Settings  # noqa: E402
+from rag1c.embeddings import Embedder  # noqa: E402
 from rag1c.retrieval import (  # noqa: E402
     RetrievalResult,
     RetrievedChunk,
@@ -803,6 +809,191 @@ def deepseek_llm_passes_max_tokens_limits() -> None:
     assert binds[0] == {"response_format": {"type": "json_object"}, "max_tokens": 321}, binds
     assert binds[1] == {"response_format": {"type": "json_object"}, "max_tokens": 654}, binds
     assert binds[2] == {"max_tokens": 123}, binds
+
+
+
+class SlowLLM(FakeLLM):
+    """Заглушка, которая считает одновременные вызовы LLM №1 и №2."""
+
+    def __init__(self, *args, delay: float = 0.05, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.delay = delay
+        self.analyzer_active = 0
+        self.analyzer_max = 0
+        self.answer_active = 0
+        self.answer_max = 0
+        self.answer_calls = 0
+
+    async def complete_json(self, system: str, user: str) -> str:
+        self.analyzer_active += 1
+        self.analyzer_max = max(self.analyzer_max, self.analyzer_active)
+        try:
+            await asyncio.sleep(self.delay)
+            return await super().complete_json(system, user)
+        finally:
+            self.analyzer_active -= 1
+
+    async def stream_json(self, system: str, user: str):
+        self.answer_active += 1
+        self.answer_max = max(self.answer_max, self.answer_active)
+        self.answer_calls += 1
+        try:
+            await asyncio.sleep(self.delay)
+            async for part in super().stream_json(system, user):
+                yield part
+                await asyncio.sleep(0)
+        finally:
+            self.answer_active -= 1
+
+
+class FailingOnceStreamLLM(SlowLLM):
+    """Первый stream_json падает, чтобы проверить освобождение семафора."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.fail_remaining = 2
+
+    async def stream_json(self, system: str, user: str):
+        if self.fail_remaining > 0:
+            self.fail_remaining -= 1
+            self.answer_active += 1
+            self.answer_max = max(self.answer_max, self.answer_active)
+            self.answer_calls += 1
+            try:
+                await asyncio.sleep(self.delay)
+                raise AgentLLMError("временная ошибка LLM")
+            finally:
+                self.answer_active -= 1
+        async for part in super().stream_json(system, user):
+            yield part
+
+
+def _limited_agent(tmp: Path, llm: FakeLLM) -> DocAgent:
+    return DocAgent(
+        settings=Settings(),
+        agent_settings=AgentSettings(
+            _env_file=None,
+            deepseek_api="test",
+            opik_enabled=False,
+            llm_max_retries=0,
+            llm_analyzer_max_concurrency=1,
+            llm_answer_max_concurrency=1,
+            message_timeout_seconds=10,
+        ),
+        llm=llm,
+        retrieval=FakeRetrieval(tmp),
+        process_catalog=lambda: list(CATALOG),
+        process_steps=lambda process_id: list(FAKE_STEP_ITEMS.get(process_id, [])),
+    )
+
+
+@test
+def doc_agent_limits_llm_concurrency_and_isolates_concurrent_chats() -> None:
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            llm = SlowLLM(
+                analysis=[
+                    _analysis(search_plan={"process_id": 4}),
+                    _analysis(search_plan={"process_id": 9}),
+                ],
+                answers=[
+                    _answer([{"type": "text", "content": "Ответ для первого чата."}]),
+                    _answer([{"type": "text", "content": "Ответ для второго чата."}]),
+                ],
+            )
+            agent = _limited_agent(Path(tmp), llm)
+            first, second = await asyncio.gather(
+                agent.process_message(
+                    "вопрос первого чата",
+                    history=[Message(role="user", content="история первого чата")],
+                ),
+                agent.process_message(
+                    "вопрос второго чата",
+                    history=[Message(role="user", content="история второго чата")],
+                ),
+            )
+            assert first.status == "success" and second.status == "success", (first, second)
+            assert {first.message, second.message} == {
+                "Ответ для первого чата.", "Ответ для второго чата."
+            }, (first.message, second.message)
+            assert llm.analyzer_max == 1, llm.analyzer_max
+            assert llm.answer_max == 1, llm.answer_max
+            assert llm.analyzer_active == 0 and llm.answer_active == 0
+            assert any("вопрос первого чата" in p and "второго" not in p for p in llm.analyzer_prompts)
+            assert any("вопрос второго чата" in p and "первого" not in p for p in llm.analyzer_prompts)
+            first_prompt = next(p for p in llm.analyzer_prompts if "вопрос первого чата" in p)
+            second_prompt = next(p for p in llm.analyzer_prompts if "вопрос второго чата" in p)
+            assert "история первого чата" in first_prompt and "история второго чата" not in first_prompt
+            assert "история второго чата" in second_prompt and "история первого чата" not in second_prompt
+
+    _run(scenario())
+
+
+@test
+def doc_agent_releases_llm_gates_after_stream_error() -> None:
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            llm = FailingOnceStreamLLM(
+                analysis=[_analysis()],
+                answers=[
+                    _answer([{"type": "text", "content": "Ответ после ошибки."}]),
+                ],
+            )
+            agent = _limited_agent(Path(tmp), llm)
+            try:
+                first = await agent.process_message("первый вопрос")
+                assert first.status == "not_found", first.status
+            except AgentLLMError:
+                pass
+            assert llm.answer_active == 0, "семафор ответа должен освобождаться при ошибке"
+            second = await agent.process_message("второй вопрос")
+            assert second.status == "success", second
+            assert llm.answer_active == 0 and llm.answer_max == 1, (llm.answer_active, llm.answer_max)
+            assert llm.answer_calls >= 3, llm.answer_calls
+
+    _run(scenario())
+
+
+
+
+class _SlowEncodeModel:
+    def __init__(self) -> None:
+        self.active = 0
+        self.max_active = 0
+        self.lock = threading.Lock()
+
+    def encode(self, texts, **kwargs):
+        with self.lock:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        try:
+            time.sleep(0.05)
+            return np.ones((len(texts), 4), dtype=np.float32)
+        finally:
+            with self.lock:
+                self.active -= 1
+
+
+@test
+def embedder_limits_concurrent_encode_calls() -> None:
+    settings = Settings(
+        embedding_model="test",
+        embedding_dim=4,
+        embedding_max_concurrency=1,
+        embedding_query_cache_size=0,
+    )
+    embedder = Embedder(settings)
+    model = _SlowEncodeModel()
+    embedder._model = model
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(embedder.embed_documents, ["a", "b"])
+        second = pool.submit(embedder.embed_documents, ["c"])
+        first.result(timeout=5)
+        second.result(timeout=5)
+    assert model.max_active == 1, model.max_active
+    assert model.active == 0
+    assert embedder.embed_documents(["d"]).shape == (1, 4)
+
 
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):

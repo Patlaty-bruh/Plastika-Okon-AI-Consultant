@@ -120,6 +120,13 @@ class DocAgent:
         self._process_steps: Callable[[int], list[StepOption]] = process_steps or (
             lambda process_id: load_process_step_items(self._settings, process_id)
         )
+        # Глобальные для экземпляра лимиты параллельных вызовов LLM (analyzer / answer+smalltalk)
+        self._analyzer_gate = asyncio.Semaphore(
+            max(1, int(self._agent_settings.llm_analyzer_max_concurrency))
+        )
+        self._answer_gate = asyncio.Semaphore(
+            max(1, int(self._agent_settings.llm_answer_max_concurrency))
+        )
 
     # ------------------------------------------------------------------ публичные API
 
@@ -297,17 +304,18 @@ class DocAgent:
                 ),
             )
         else:
-            async with asyncio.timeout_at(call_timeout):
-                analysis = await build_analysis(
-                    text,
-                    hist,
-                    prev_state,
-                    llm=self._llm,
-                    settings=self._agent_settings,
-                    process_catalog=process_catalog,
-                    selected_topic=selected,
-                    clarification=clarification,
-                )
+            async with self._analyzer_gate:
+                async with asyncio.timeout_at(call_timeout):
+                    analysis = await build_analysis(
+                        text,
+                        hist,
+                        prev_state,
+                        llm=self._llm,
+                        settings=self._agent_settings,
+                        process_catalog=process_catalog,
+                        selected_topic=selected,
+                        clarification=clarification,
+                    )
 
         if analysis.status == "clarification":
             yield {
@@ -327,8 +335,9 @@ class DocAgent:
         if analysis.status == "no_rag":
             answer = (analysis.answer or "").strip()
             if not answer:
-                async with asyncio.timeout_at(call_timeout):
-                    answer = await generate_smalltalk_answer(text, answer_history, llm=self._llm)
+                async with self._answer_gate:
+                    async with asyncio.timeout_at(call_timeout):
+                        answer = await generate_smalltalk_answer(text, answer_history, llm=self._llm)
             answer = answer.strip() or DEFAULT_NOT_FOUND_ANSWER
             yield {"type": "text_start"}
             yield {"type": "text_delta", "text": answer}
@@ -530,6 +539,20 @@ class DocAgent:
             return AgentState(current_topic=CurrentTopic(title=top.title, process_id=top.id))
         return prev_state
 
+    async def _gated_answer_stream(
+        self,
+        text: str,
+        hist: Sequence[Message],
+        plan: SearchPlan,
+        execution: ExecutionResult,
+    ) -> AsyncIterator[str]:
+        """Поток ответа LLM №2 под общим семафором (освобождается при закрытии генератора)."""
+        async with self._answer_gate:
+            async for piece in stream_answer_text(
+                text, hist, plan, execution, llm=self._llm
+            ):
+                yield piece
+
     async def _stream_answer_events(
         self,
         text: str,
@@ -559,9 +582,10 @@ class DocAgent:
             attempt_status: str | None = None
             current_text_len = 0
             text_started = False
+            aiter = None
             try:
-                aiter = stream_answer_text(
-                    text, hist, plan, execution, llm=self._llm
+                aiter = self._gated_answer_stream(
+                    text, hist, plan, execution
                 ).__aiter__()
                 while True:
                     try:
@@ -666,6 +690,12 @@ class DocAgent:
                     # пользователю уже начали отправлять блоки — повтор дал бы дубль
                     emitted_partial = True
                     break
+            finally:
+                if aiter is not None:
+                    try:
+                        await aiter.aclose()
+                    except Exception:  # noqa: BLE001 — закрытие генератора не должно менять исход ошибки
+                        log.debug("Ошибка закрытия потокового генератора ответа", exc_info=True)
 
         new_state = self._state_after_success(
             prev_state, plan, execution, selected, fallback_topic

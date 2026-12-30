@@ -1,6 +1,7 @@
 # torch ставится отдельно CPU-сборкой (см. Dockerfile): https://download.pytorch.org/whl/cpu
 sentence-transformers==6.3.0
 psycopg[binary]==3.3.9
+psycopg-pool==3.3.4
 pgvector==0.5.1
 langchain-openai==1.8.10
 pydantic-settings==2.16.3

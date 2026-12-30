@@ -321,10 +321,10 @@ class BlockSender:
 
 
 class MessageWorker:
-    """Очередь входящих сообщений + один фоновый consumer (строго по очереди).
+    """Обработка одного входящего сообщения Telegram.
 
-    Очередь живёт в памяти процесса: при перезапуске backend'а необработанные
-    сообщения теряются (повторная доставка Telegram отсекается по update_id).
+    Постановкой в ограниченную очередь, dedup и per-chat порядком занимается
+    UpdateDispatcher; сюда сообщение попадает уже в контексте worker'а своего чата.
     """
 
     def __init__(
@@ -342,65 +342,6 @@ class MessageWorker:
         self._store = store
         self._admin_store = admin_store
         self._roots = settings.attachment_roots()
-        self.queue: asyncio.Queue[IncomingMessage] = asyncio.Queue(maxsize=settings.queue_maxsize)
-        self._task: asyncio.Task | None = None
-        # сколько сообщений обрабатывается прямо сейчас (для мониторинга админки)
-        self.busy = 0
-
-    def start(self) -> None:
-        if self._task is None:
-            self._task = asyncio.create_task(self._consume(), name="telegram-consumer")
-
-    async def stop(self) -> None:
-        if self._task is None:
-            return
-        self._task.cancel()
-        try:
-            await self._task
-        except asyncio.CancelledError:
-            pass
-        self._task = None
-
-    def enqueue(self, item: IncomingMessage) -> bool:
-        """Поставить сообщение в очередь; False — очередь переполнена."""
-        try:
-            self.queue.put_nowait(item)
-        except asyncio.QueueFull:
-            log.warning(
-                "Очередь переполнена (maxsize=%d): update_id=%s отклонён",
-                self._settings.queue_maxsize, item.update_id,
-            )
-            return False
-        return True
-
-    async def queue_stats(self) -> dict[str, Any]:
-        """Фактическое состояние очереди для админ-панели."""
-        avg_wait = None
-        if self._admin_store is not None:
-            try:
-                avg_wait = await asyncio.to_thread(self._admin_store.queue_avg_wait)
-            except Exception:  # noqa: BLE001 — мониторинг не должен ломать обработку
-                log.exception("Не удалось вычислить среднее ожидание очереди")
-        return {
-            "size": self.queue.qsize(),
-            "active_tasks": self.busy,
-            "avg_wait_sec": float(avg_wait or 0.0),
-            "maxsize": self._settings.queue_maxsize,
-        }
-
-    async def _consume(self) -> None:
-        while True:
-            item = await self.queue.get()
-            self.busy += 1
-            try:
-                await self.handle_message(item)
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001 — ошибка одного сообщения не останавливает consumer
-                log.exception("Ошибка обработки сообщения update_id=%s", item.update_id)
-            finally:
-                self.busy = max(0, self.busy - 1)
-                self.queue.task_done()
 
     # ------------------------------------------------------------------ обработка
 
@@ -727,6 +668,12 @@ class MessageWorker:
                 f"Ошибка обработки ответа агента: {type(exc).__name__}", sender,
             )
             return
+        finally:
+            # При отмене задачи (shutdown) не оставляем фоновую отправку черновика.
+            try:
+                await sender._stop_draft()
+            except Exception:  # noqa: BLE001
+                pass
 
         agent_sec = time.monotonic() - agent_started
         if result is None:

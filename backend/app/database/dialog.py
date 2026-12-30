@@ -15,6 +15,7 @@ from psycopg.types.json import Jsonb
 
 from agent.schemas import Message
 from backend.app.config import BackendSettings
+from backend.app.database.pool import DatabasePool
 
 log = logging.getLogger(__name__)
 
@@ -88,19 +89,17 @@ def wait_for_database(settings: BackendSettings, *, timeout: float | None = None
 class DialogStore:
     """История сообщений, state, обработанные update_id и ожидающие уточнения по chat_id."""
 
-    def __init__(self, settings: BackendSettings) -> None:
+    def __init__(self, settings: BackendSettings, *, pool: DatabasePool | None = None) -> None:
         self._settings = settings
-
-    def _connect(self) -> psycopg.Connection:
-        return psycopg.connect(**self._settings.db_conninfo)
+        self._pool = pool or DatabasePool(settings, name="dialog")
 
     def init_schema(self) -> None:
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             conn.execute(SCHEMA_SQL)
 
     def register_update(self, update_id: int) -> bool:
         """True — update новый; False — уже обрабатывался (повторная доставка Telegram)."""
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             row = conn.execute(
                 "INSERT INTO telegram_updates (update_id) VALUES (%s) "
                 "ON CONFLICT (update_id) DO NOTHING RETURNING update_id",
@@ -110,7 +109,7 @@ class DialogStore:
 
     def load_dialog(self, chat_id: int, limit: int) -> tuple[list[Message], dict[str, Any]]:
         """Последние `limit` сообщений (в хронологическом порядке) и state диалога."""
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             rows = conn.execute(
                 "SELECT role, content FROM ("
                 "  SELECT id, role, content FROM telegram_messages "
@@ -132,7 +131,7 @@ class DialogStore:
         `cleared_at` и больше не попадают в историю агента. Активные уточнения
         отменяются. Возвращает число скрытых сообщений.
         """
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             with conn.transaction():
                 cursor = conn.execute(
                     "UPDATE telegram_messages SET cleared_at = now() "
@@ -157,7 +156,7 @@ class DialogStore:
         self, chat_id: int, user_message: str, assistant_message: str, state: dict[str, Any]
     ) -> None:
         """Сохранить пару сообщений и обновлённый state одной транзакцией."""
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             with conn.transaction():
                 conn.execute(
                     "INSERT INTO telegram_messages (chat_id, role, content) VALUES (%s, 'user', %s)",
@@ -175,7 +174,7 @@ class DialogStore:
 
     def save_assistant(self, chat_id: int, assistant_message: str, state: dict[str, Any]) -> None:
         """Сохранить только ответ ассистента (продолжение после выбора темы кнопкой)."""
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             with conn.transaction():
                 conn.execute(
                     "INSERT INTO telegram_messages (chat_id, role, content) VALUES (%s, 'assistant', %s)",
@@ -198,7 +197,7 @@ class DialogStore:
         clarification_message: str,
         topic_options: list[dict[str, Any]],
     ) -> None:
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             conn.execute(
                 "INSERT INTO telegram_clarifications "
                 "(id, chat_id, message_id, original_message, clarification_message, topic_options) "
@@ -214,14 +213,14 @@ class DialogStore:
             )
 
     def set_clarification_message_id(self, clarification_id: str, message_id: int) -> None:
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             conn.execute(
                 "UPDATE telegram_clarifications SET message_id = %s WHERE id = %s",
                 (message_id, clarification_id),
             )
 
     def cancel_clarification(self, clarification_id: str) -> None:
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             conn.execute(
                 "UPDATE telegram_clarifications SET status = 'cancelled', closed_at = now() "
                 "WHERE id = %s AND status = 'active'",
@@ -230,7 +229,7 @@ class DialogStore:
 
     def cancel_pending_clarifications(self, chat_id: int) -> list[dict[str, Any]]:
         """Атомарно отменить все активные уточнения чата; вернуть отменённые (свежие первыми)."""
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             rows = conn.execute(
                 "UPDATE telegram_clarifications SET status = 'cancelled', closed_at = now() "
                 "WHERE chat_id = %s AND status = 'active' "
@@ -244,7 +243,7 @@ class DialogStore:
 
     def get_clarification(self, clarification_id: str, chat_id: int) -> dict[str, Any] | None:
         """Прочитать активное уточнение (без изменения статуса) для перелистывания кнопок."""
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             row = conn.execute(
                 "SELECT " + _CLARIFICATION_COLUMNS + " FROM telegram_clarifications "
                 "WHERE id = %s AND chat_id = %s AND status = 'active' "
@@ -255,7 +254,7 @@ class DialogStore:
 
     def consume_clarification(self, clarification_id: str, chat_id: int) -> dict[str, Any] | None:
         """Атомарно забрать активное уточнение; None — не найдено, чужое, устарело или уже использовано."""
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             row = conn.execute(
                 "UPDATE telegram_clarifications SET status = 'consumed', closed_at = now() "
                 "WHERE id = %s AND chat_id = %s AND status = 'active' "

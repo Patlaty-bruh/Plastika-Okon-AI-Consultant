@@ -14,6 +14,7 @@ from typing import Any, Iterable, Sequence
 import psycopg
 
 from backend.app.config import BackendSettings
+from backend.app.database.pool import DatabasePool
 
 log = logging.getLogger(__name__)
 
@@ -72,14 +73,12 @@ class UserAlreadyExists(RuntimeError):
 class AdminStore:
     """Пользователи бота (доступ, блокировка) и журнал запросов для админ-панели."""
 
-    def __init__(self, settings: BackendSettings) -> None:
+    def __init__(self, settings: BackendSettings, *, pool: DatabasePool | None = None) -> None:
         self._settings = settings
-
-    def _connect(self) -> psycopg.Connection:
-        return psycopg.connect(**self._settings.db_conninfo)
+        self._pool = pool or DatabasePool(settings, name="admin")
 
     def init_schema(self) -> None:
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             conn.execute(SCHEMA_SQL)
 
     # ---------- пользователи ----------
@@ -87,7 +86,7 @@ class AdminStore:
     def sync_env_users(self, ids: Iterable[int]) -> int:
         """Добавить разрешённые из .env ID в таблицу (существующие статусы не трогаем)."""
         added = 0
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             for telegram_id in ids:
                 row = conn.execute(
                     "INSERT INTO telegram_users (telegram_id, status, source) VALUES (%s, 'active', 'env') "
@@ -107,7 +106,7 @@ class AdminStore:
         candidates = [int(item) for item in ids if isinstance(item, int)]
         if not candidates:
             return False
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             rows = conn.execute(
                 "SELECT status FROM telegram_users WHERE telegram_id = ANY(%s)", (candidates,)
             ).fetchall()
@@ -122,7 +121,7 @@ class AdminStore:
         которых админ не редактировал вручную (`source = 'admin'`): ручные
         правки из админ-панели не должны затираться данными профиля Telegram.
         """
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             conn.execute(
                 "INSERT INTO telegram_users (telegram_id, name, username, status, source, last_activity_at) "
                 "VALUES (%s, %s, %s, 'active', 'env', now()) "
@@ -136,7 +135,7 @@ class AdminStore:
             )
 
     def add_user(self, telegram_id: int, name: str = "", username: str = "") -> dict[str, Any]:
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             row = conn.execute(
                 "INSERT INTO telegram_users (telegram_id, name, username, status, source) "
                 "VALUES (%s, %s, %s, 'active', 'admin') "
@@ -153,7 +152,7 @@ class AdminStore:
         `source = 'admin'` помечает профиль как отредактированный вручную,
         чтобы последующие сообщения не перезаписывали его данными Telegram.
         """
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             row = conn.execute(
                 "UPDATE telegram_users SET name = %s, username = %s, source = 'admin' "
                 "WHERE telegram_id = %s RETURNING telegram_id",
@@ -164,7 +163,7 @@ class AdminStore:
         return self.get_user(telegram_id)
 
     def set_user_status(self, telegram_id: int, status: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             row = conn.execute(
                 "UPDATE telegram_users SET status = %s WHERE telegram_id = %s RETURNING telegram_id",
                 (status, telegram_id),
@@ -174,7 +173,7 @@ class AdminStore:
         return self.get_user(telegram_id)
 
     def get_user(self, telegram_id: int) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             cur = conn.execute(
                 "SELECT u.telegram_id, u.name, u.username, u.status, u.source, u.added_at, "
                 "  GREATEST(u.last_activity_at, "
@@ -200,7 +199,7 @@ class AdminStore:
         params: list[Any] = [search.strip(), pattern, pattern, pattern, status, status]
         where_sql = " WHERE " + " AND ".join(where)
         offset = (page - 1) * page_size
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             total = conn.execute(
                 "SELECT count(*) FROM telegram_users u" + where_sql, params
             ).fetchone()[0]
@@ -241,7 +240,7 @@ class AdminStore:
                 value = Jsonb(value) if value is not None else None
             values.append(value)
         placeholders = ", ".join(["%s"] * len(columns))
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             conn.execute(
                 f"INSERT INTO request_log ({', '.join(columns)}) VALUES ({placeholders}) "
                 "ON CONFLICT (request_id) DO NOTHING",
@@ -278,7 +277,7 @@ class AdminStore:
             where.append("r.user_id = %s")
             params.append(user_id)
         where_sql = (" WHERE " + " AND ".join(where)) if where else ""
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             total = conn.execute(
                 "SELECT count(*) FROM request_log r" + where_sql, params
             ).fetchone()[0]
@@ -320,7 +319,7 @@ class AdminStore:
         return self._request_query(date_from=date_from, date_to=date_to, limit=limit, offset=offset)
 
     def get_request(self, request_id: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             cur = conn.execute(
                 "SELECT r.*, "
                 "  CASE WHEN u.telegram_id IS NOT NULL THEN u.name ELSE r.user_name END AS user_name, "
@@ -357,7 +356,7 @@ class AdminStore:
         if date_to is not None:
             where.append("received_at < %s")
             params.append(date_to)
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             cur = conn.execute(
                 "SELECT * FROM request_log WHERE " + " AND ".join(where) +
                 " ORDER BY received_at DESC LIMIT 5000",
@@ -401,7 +400,7 @@ class AdminStore:
         return errors[start:start + page_size], total
 
     def queue_avg_wait(self, limit: int = 100) -> float | None:
-        with self._connect() as conn:
+        with self._pool.connection() as conn:
             row = conn.execute(
                 "SELECT avg(queue_wait_sec) FROM ("
                 "  SELECT queue_wait_sec FROM request_log "
